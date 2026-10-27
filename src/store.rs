@@ -1,7 +1,7 @@
 //! Private, versioned session storage. Images are written before the manifest.
 use crate::{
     document::{Annotation, Document, new_id, save_image},
-    geometry::Rect,
+    geometry::{Point, Rect},
 };
 use anyhow::{Context as _, Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
@@ -83,6 +83,18 @@ pub struct HistoryRecord {
     pub label: String,
     #[serde(default)]
     pub rect: Option<Rect>,
+    #[serde(default = "unit_scale")]
+    pub scale: f64,
+    #[serde(default)]
+    pub origin: Point,
+    #[serde(default)]
+    pub full_frame: bool,
+    #[serde(default)]
+    pub preview: Option<String>,
+}
+
+fn unit_scale() -> f64 {
+    1.0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -156,6 +168,16 @@ impl State {
                 "历史标识为空或重复"
             );
             validate_asset(&record.asset)?;
+            if let Some(preview) = &record.preview {
+                validate_asset(preview)?;
+            }
+            ensure!(
+                record.scale.is_finite()
+                    && record.scale > 0.0
+                    && record.origin.x.is_finite()
+                    && record.origin.y.is_finite(),
+                "历史截图坐标无效"
+            );
             if let Some(rect) = record.rect {
                 ensure!(
                     [rect.x, rect.y, rect.width, rect.height]
@@ -281,6 +303,10 @@ impl Store {
             created: unix_seconds(),
             label: "截图".into(),
             rect: None,
+            scale: 1.0,
+            origin: Point::default(),
+            full_frame: false,
+            preview: None,
         });
         if self.state.history.len() > limit {
             self.state.history.drain(..self.state.history.len() - limit);
@@ -396,12 +422,9 @@ impl Store {
             .pins
             .iter()
             .map(|pin| pin.asset.as_str())
-            .chain(
-                self.state
-                    .history
-                    .iter()
-                    .map(|record| record.asset.as_str()),
-            )
+            .chain(self.state.history.iter().flat_map(|record| {
+                std::iter::once(record.asset.as_str()).chain(record.preview.as_deref())
+            }))
             .collect();
         for entry in fs::read_dir(self.root.join("assets"))? {
             let entry = entry?;
@@ -684,6 +707,28 @@ fn unix_seconds() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn legacy_history_defaults_keep_records_readable_and_preview_assets_are_retained() -> Result<()>
+    {
+        let record: HistoryRecord = serde_json::from_str(
+            r#"{"id":"old","asset":"image.png","created":1,"label":"截图","rect":null}"#,
+        )?;
+        assert_eq!(record.scale, 1.0);
+        assert!(!record.full_frame);
+        let root = std::env::temp_dir().join(format!("snapwell-preview-{}", new_id()));
+        let mut store = Store::open(root.clone())?;
+        let doc = Document::new(RgbaImage::from_pixel(3, 2, image::Rgba([20, 40, 80, 255])));
+        store.add_history(&doc, 10)?;
+        let preview = store.add_asset(&doc)?;
+        store.state.history[0].preview = Some(preview.clone());
+        store.collect_unused_assets()?;
+        assert!(store.asset_path(&preview)?.is_file());
+        store.state.history.clear();
+        store.collect_unused_assets()?;
+        assert!(!store.asset_path(&preview)?.exists());
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
     use image::{Rgba, RgbaImage};
     struct Temporary(PathBuf);
     impl Temporary {

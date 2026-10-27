@@ -198,8 +198,11 @@ pub fn show(app: &adw::Application, settings: &gio::Settings) {
         let saved_settings = settings.clone();
         let parent = dialog.downgrade();
         row.connect_apply(move |row| {
-            let result = parse_shortcuts(row.text().as_str())
-                .and_then(|keys| saved_settings.set_strv(key, keys.as_slice()).map_err(Into::into));
+            let result = parse_shortcuts(row.text().as_str()).and_then(|keys| {
+                saved_settings
+                    .set_strv(key, keys.as_slice())
+                    .map_err(Into::into)
+            });
             if let Err(error) = result {
                 row.add_css_class("error");
                 if let Some(parent) = parent.upgrade() {
@@ -399,10 +402,23 @@ pub fn history(app: &adw::Application, store: Rc<RefCell<Store>>) {
         preview.set_content_fit(gtk::ContentFit::Contain);
         preview.set_margin_top(8);
         preview.set_margin_bottom(8);
-        if let Ok(path) = saved_store.borrow().asset_path(&record.asset) {
+        if let Ok(path) = saved_store
+            .borrow()
+            .asset_path(record.preview.as_deref().unwrap_or(&record.asset))
+        {
             if let Ok(pixbuf) = gtk::gdk_pixbuf::Pixbuf::from_file_at_scale(path, 112, 72, true) {
-                let format=if pixbuf.has_alpha(){gtk::gdk::MemoryFormat::R8g8b8a8}else{gtk::gdk::MemoryFormat::R8g8b8};
-                let texture=gtk::gdk::MemoryTexture::new(pixbuf.width(),pixbuf.height(),format,&pixbuf.read_pixel_bytes(),pixbuf.rowstride() as usize);
+                let format = if pixbuf.has_alpha() {
+                    gtk::gdk::MemoryFormat::R8g8b8a8
+                } else {
+                    gtk::gdk::MemoryFormat::R8g8b8
+                };
+                let texture = gtk::gdk::MemoryTexture::new(
+                    pixbuf.width(),
+                    pixbuf.height(),
+                    format,
+                    &pixbuf.read_pixel_bytes(),
+                    pixbuf.rowstride() as usize,
+                );
                 preview.set_paintable(Some(&texture));
             }
         }

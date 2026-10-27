@@ -4,7 +4,7 @@ use crate::{
 };
 use adw::prelude::*;
 use anyhow::{Context as _, Result};
-use gtk::{cairo, gdk, glib};
+use gtk::{cairo, gdk, gio, glib, pango};
 use snapwell::{
     document::{Annotation, Document, Tool, paint_preview, surface_image},
     geometry::{Point, Rect},
@@ -12,9 +12,19 @@ use snapwell::{
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
+    sync::Arc,
 };
 
 type Completion = Box<dyn Fn(Rc<CaptureSession>, Document, Point, String)>;
+type ReplayHandler = Box<dyn Fn(i32) -> Option<ReplayFrame>>;
+
+#[derive(Clone)]
+pub struct ReplayFrame {
+    pub document: Document,
+    pub rect: Option<Rect>,
+    pub scale: f64,
+    pub origin: Point,
+}
 
 #[derive(Clone, Copy)]
 enum Drag {
@@ -22,17 +32,30 @@ enum Drag {
     Move(Rect),
     Resize(Rect, i32, i32),
     Draw,
+    Edit,
+    EditResize(Rect, i32, i32),
 }
 
 pub struct CaptureSession {
     app: adw::Application,
     bridge: Bridge,
+    settings: gio::Settings,
     pub info: CaptureInfo,
     document: RefCell<Document>,
+    live_image: Arc<image::RgbaImage>,
     surface: RefCell<cairo::ImageSurface>,
     pixels: RefCell<image::RgbaImage>,
     pub windows: RefCell<Vec<gtk::Window>>,
     areas: RefCell<Vec<gtk::DrawingArea>>,
+    toolbars: RefCell<Vec<gtk::Box>>,
+    toolbar_visible: Cell<bool>,
+    tool_buttons: RefCell<Vec<(Tool, gtk::ToggleButton)>>,
+    spins: RefCell<Vec<(i32, gtk::SpinButton)>>,
+    fill_buttons: RefCell<Vec<gtk::CheckButton>>,
+    frame_scale: Cell<f64>,
+    frame_origin: Cell<Point>,
+    replay: RefCell<Option<ReplayHandler>>,
+    replaying: Cell<bool>,
     selection: Cell<Option<Rect>>,
     hover: Cell<Option<Rect>>,
     pointer: Cell<Point>,
@@ -43,9 +66,17 @@ pub struct CaptureSession {
     pen_width: Cell<f64>,
     font_size: Cell<f64>,
     text_rotation: Cell<f64>,
+    font: RefCell<String>,
     fill: Cell<bool>,
     strength: Cell<f32>,
     pending: RefCell<Option<Annotation>>,
+    editing: Cell<Option<usize>>,
+    edit_start: RefCell<Option<Annotation>>,
+    brush: Cell<bool>,
+    hover_busy: Cell<bool>,
+    building: Cell<bool>,
+    warp_busy: Cell<bool>,
+    warp_delta: Cell<Point>,
     polyline: Cell<bool>,
     magnifier: Cell<bool>,
     cross_lines: Cell<bool>,
@@ -62,6 +93,7 @@ impl CaptureSession {
     pub async fn show(
         app: &adw::Application,
         bridge: Bridge,
+        settings: &gio::Settings,
         info: CaptureInfo,
         document: Document,
         options: SnipOptions,
@@ -71,6 +103,7 @@ impl CaptureSession {
         let session = Self::new(
             app,
             bridge,
+            settings,
             info,
             document,
             options,
@@ -79,17 +112,30 @@ impl CaptureSession {
             on_complete,
         )?;
         for monitor in session.info.monitors.clone() {
+            if session.done.get() {
+                break;
+            }
             if let Err(error) = session.build_window(&monitor, true).await {
+                let cancelled = session.done.get();
                 session.close();
+                if cancelled {
+                    return Ok(session);
+                }
                 return Err(error);
             }
+            if session.done.get() {
+                session.close();
+                break;
+            }
         }
+        session.building.set(false);
         Ok(session)
     }
 
     pub async fn edit(
         app: &adw::Application,
         bridge: Bridge,
+        settings: &gio::Settings,
         document: Document,
         position: Point,
         on_complete: Completion,
@@ -117,6 +163,7 @@ impl CaptureSession {
         let session = Self::new(
             app,
             bridge,
+            settings,
             info,
             document,
             SnipOptions::default(),
@@ -128,12 +175,14 @@ impl CaptureSession {
             session.close();
             return Err(error);
         }
+        session.building.set(false);
         Ok(session)
     }
 
     fn new(
         app: &adw::Application,
         bridge: Bridge,
+        settings: &gio::Settings,
         info: CaptureInfo,
         document: Document,
         options: SnipOptions,
@@ -144,15 +193,28 @@ impl CaptureSession {
         let surface = document.render_surface()?;
         let pixels = surface_image(&surface)?;
         let pointer = info.cursor;
+        let scale = info.scale;
+        let origin = info.origin;
         Ok(Rc::new(Self {
             app: app.clone(),
             bridge,
+            settings: settings.clone(),
             info,
+            live_image: document.image.clone(),
             document: RefCell::new(document),
             surface: RefCell::new(surface),
             pixels: RefCell::new(pixels),
             windows: RefCell::new(vec![]),
             areas: RefCell::new(vec![]),
+            toolbars: RefCell::new(vec![]),
+            toolbar_visible: Cell::new(true),
+            tool_buttons: RefCell::new(vec![]),
+            spins: RefCell::new(vec![]),
+            fill_buttons: RefCell::new(vec![]),
+            frame_scale: Cell::new(scale),
+            frame_origin: Cell::new(origin),
+            replay: RefCell::new(None),
+            replaying: Cell::new(false),
             selection: Cell::new(initial),
             hover: Cell::new(None),
             pointer: Cell::new(pointer),
@@ -163,9 +225,17 @@ impl CaptureSession {
             pen_width: Cell::new(3.0),
             font_size: Cell::new(24.0),
             text_rotation: Cell::new(0.0),
+            font: RefCell::new(settings.string("text-font").to_string()),
             fill: Cell::new(false),
             strength: Cell::new(10.0),
             pending: RefCell::new(None),
+            editing: Cell::new(None),
+            edit_start: RefCell::new(None),
+            brush: Cell::new(false),
+            hover_busy: Cell::new(false),
+            building: Cell::new(true),
+            warp_busy: Cell::new(false),
+            warp_delta: Cell::new(Point::default()),
             polyline: Cell::new(false),
             magnifier: Cell::new(true),
             cross_lines: Cell::new(false),
@@ -180,6 +250,9 @@ impl CaptureSession {
     }
 
     async fn build_window(self: &Rc<Self>, monitor: &Monitor, fullscreen: bool) -> Result<()> {
+        if self.done.get() {
+            return Ok(());
+        }
         let token = format!("Snapwell:{}", glib::uuid_string_random());
         let window = gtk::Window::builder()
             .application(&self.app)
@@ -208,6 +281,7 @@ impl CaptureSession {
         let overlay = gtk::Overlay::new();
         overlay.set_child(Some(&area));
         let toolbar = self.toolbar();
+        self.toolbars.borrow_mut().push(toolbar.clone());
         toolbar.set_halign(gtk::Align::Center);
         toolbar.set_valign(gtk::Align::End);
         toolbar.set_margin_bottom(16);
@@ -230,6 +304,20 @@ impl CaptureSession {
             window.set_child(Some(&layout));
         }
         self.attach_input(&area, monitor);
+        let toolbar_keys = gtk::EventControllerKey::new();
+        toolbar_keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak = Rc::downgrade(self);
+        toolbar_keys.connect_key_pressed(move |_, key, _, mods| {
+            if key == gdk::Key::space {
+                if let Some(session) = weak.upgrade() {
+                    if !session.suspended.get() {
+                        return session.key(key, mods);
+                    }
+                }
+            }
+            glib::Propagation::Proceed
+        });
+        window.add_controller(toolbar_keys);
         let keys = gtk::EventControllerKey::new();
         let weak = Rc::downgrade(self);
         keys.connect_key_pressed(move |_, key, _, mods| {
@@ -246,6 +334,14 @@ impl CaptureSession {
             }
         });
         window.add_controller(keys);
+        let weak = Rc::downgrade(self);
+        window.connect_is_active_notify(move |window| {
+            if !window.is_active() {
+                if let Some(session) = weak.upgrade() {
+                    session.schedule_focus_check();
+                }
+            }
+        });
         let weak = Rc::downgrade(self);
         window.connect_close_request(move |_| {
             if let Some(s) = weak.upgrade() {
@@ -273,6 +369,10 @@ impl CaptureSession {
                 }
             }
         }
+        if self.done.get() {
+            window.destroy();
+            return Ok(());
+        }
         window.present();
         area.grab_focus();
         let position = self.edit_position.unwrap_or(Point {
@@ -280,11 +380,364 @@ impl CaptureSession {
             y: monitor.y,
         });
         let focus = self.edit_position.is_some() || monitor.rect().contains(self.info.cursor);
-        self.bridge.configure(&token,serde_json::json!({"x":position.x,"y":position.y,"width":monitor.width.min(if fullscreen{f64::MAX}else{1200.0}),"height":monitor.height.min(if fullscreen{f64::MAX}else{800.0}),"above":true,"focus":focus,"sticky":false,"kind":if fullscreen{"capture"}else{"editor"}})).await?;
+        let configured=self.bridge.configure(&token,serde_json::json!({"x":position.x,"y":position.y,"width":monitor.width.min(if fullscreen{f64::MAX}else{1200.0}),"height":monitor.height.min(if fullscreen{f64::MAX}else{800.0}),"above":true,"focus":focus,"sticky":false,"kind":if fullscreen{"capture"}else{"editor"}})).await;
+        if self.done.get() {
+            window.destroy();
+            return Ok(());
+        }
+        configured?;
         if focus {
             area.grab_focus();
         }
         Ok(())
+    }
+
+    fn set_tool(&self, tool: Tool) {
+        if self.tool.get() == tool {
+            return;
+        }
+        self.commit_pending();
+        self.tool.set(tool);
+        for (kind, button) in self.tool_buttons.borrow().iter() {
+            button.set_active(*kind == tool);
+        }
+        self.redraw();
+    }
+
+    fn update_pending_style(&self) {
+        if let Some(annotation) = self.pending.borrow_mut().as_mut() {
+            annotation.color = self.color.get();
+            annotation.width = self.pen_width.get();
+            annotation.font_size = self.font_size.get();
+            annotation.font = self.font.borrow().clone();
+            annotation.rotation = self.text_rotation.get();
+            annotation.fill = self.fill.get();
+            annotation.strength = self.strength.get();
+        }
+        self.redraw();
+    }
+
+    fn undo(&self, redo: bool) {
+        self.commit_pending();
+        if redo {
+            self.document.borrow_mut().redo();
+        } else {
+            self.document.borrow_mut().undo();
+        }
+        self.refresh();
+    }
+
+    fn choose_color(self: &Rc<Self>) {
+        if self.suspended.replace(true) {
+            return;
+        }
+        let session = self.clone();
+        glib::spawn_future_local(async move {
+            let color = session.color.get();
+            let initial = gdk::RGBA::new(
+                color[0] as f32,
+                color[1] as f32,
+                color[2] as f32,
+                color[3] as f32,
+            );
+            let result = gtk::ColorDialog::new()
+                .choose_rgba_future(session.parent().as_ref(), Some(&initial))
+                .await;
+            if !session.done.get() {
+                if let Ok(color) = result {
+                    session.color.set([
+                        color.red() as f64,
+                        color.green() as f64,
+                        color.blue() as f64,
+                        color.alpha() as f64,
+                    ]);
+                    session.update_pending_style();
+                }
+            }
+            session.resume();
+        });
+    }
+
+    fn choose_font(self: &Rc<Self>) {
+        if self.suspended.replace(true) {
+            return;
+        }
+        let session = self.clone();
+        glib::spawn_future_local(async move {
+            let mut initial = pango::FontDescription::from_string(&session.font.borrow());
+            initial.set_absolute_size(session.font_size.get() * pango::SCALE as f64);
+            let result = gtk::FontDialog::new()
+                .choose_font_future(session.parent().as_ref(), Some(&initial))
+                .await;
+            if !session.done.get() {
+                if let Ok(font) = result {
+                    *session.font.borrow_mut() = font.to_string();
+                    let size = font.size() as f64 / pango::SCALE as f64
+                        * if font.is_size_absolute() {
+                            1.0
+                        } else {
+                            96.0 / 72.0
+                        };
+                    session.font_size.set(size.clamp(6.0, 256.0));
+                    for (kind, spin) in session.spins.borrow().iter() {
+                        if *kind == 1 {
+                            spin.set_value(session.font_size.get());
+                        }
+                    }
+                    session.update_pending_style();
+                }
+            }
+            session.resume();
+        });
+    }
+
+    fn schedule_focus_check(self: &Rc<Self>) {
+        if self.building.get() || self.done.get() || !self.settings.boolean("close-on-focus-loss") {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        glib::idle_add_local_once(move || {
+            let Some(session) = weak.upgrade() else {
+                return;
+            };
+            if session.building.get()
+                || session.done.get()
+                || session.suspended.get()
+                || !session.settings.boolean("close-on-focus-loss")
+            {
+                return;
+            }
+            if session.windows.borrow().iter().any(gtk::Window::is_active) {
+                return;
+            }
+            let mut active = session.app.active_window().filter(gtk::Window::is_active);
+            while let Some(window) = active {
+                if session.windows.borrow().iter().any(|own| own == &window) {
+                    return;
+                }
+                active = window.transient_for();
+            }
+            session.close();
+        });
+    }
+
+    fn update_hover(self: &Rc<Self>) {
+        if self.selection.get().is_some() || self.replaying.get() || self.done.get() {
+            self.hover.set(None);
+            return;
+        }
+        let point = self.pointer.get();
+        let candidate = self
+            .info
+            .windows
+            .iter()
+            .find(|w| w.rect().contains(point))
+            .cloned();
+        self.hover.set(if self.settings.boolean("detect-windows") {
+            candidate.as_ref().map(|w| w.rect())
+        } else {
+            None
+        });
+        if !self.settings.boolean("detect-elements")
+            || candidate.is_none()
+            || self.hover_busy.replace(true)
+        {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            loop {
+                let Some(session) = weak.upgrade() else {
+                    return;
+                };
+                if session.done.get()
+                    || session.suspended.get()
+                    || session.replaying.get()
+                    || session.selection.get().is_some()
+                    || !session.settings.boolean("detect-elements")
+                {
+                    session.hover_busy.set(false);
+                    return;
+                }
+                let point = session.pointer.get();
+                let Some(window) = session
+                    .info
+                    .windows
+                    .iter()
+                    .find(|w| w.rect().contains(point))
+                    .cloned()
+                else {
+                    session.hover_busy.set(false);
+                    return;
+                };
+                let control = crate::elements::detect(&window, point).await;
+                if session.pointer.get() != point {
+                    continue;
+                }
+                session.hover_busy.set(false);
+                if !session.done.get()
+                    && !session.suspended.get()
+                    && !session.replaying.get()
+                    && session.selection.get().is_none()
+                {
+                    session.hover.set(control.or_else(|| {
+                        session
+                            .settings
+                            .boolean("detect-windows")
+                            .then_some(window.rect())
+                    }));
+                    session.redraw();
+                }
+                return;
+            }
+        });
+    }
+
+    fn nudge_pointer(self: &Rc<Self>, dx: f64, dy: f64) {
+        let before = self.pointer.get();
+        let bounds = if self.edit_position.is_some() {
+            self.frame_bounds()
+        } else {
+            Rect {
+                x: self.info.origin.x,
+                y: self.info.origin.y,
+                width: self.info.width as f64 / self.info.scale,
+                height: self.info.height as f64 / self.info.scale,
+            }
+        };
+        let step = 1.0 / self.frame_scale.get();
+        let point = Point {
+            x: (before.x + dx).clamp(bounds.x, (bounds.x + bounds.width - step).max(bounds.x)),
+            y: (before.y + dy).clamp(bounds.y, (bounds.y + bounds.height - step).max(bounds.y)),
+        };
+        self.pointer.set(point);
+        if self.drag.get().is_some() {
+            let start = self.start.get();
+            self.drag_update(point.x - start.x, point.y - start.y);
+        }
+        self.magnifier.set(true);
+        self.update_hover();
+        self.redraw();
+        let delta = self.warp_delta.get();
+        self.warp_delta.set(Point {
+            x: delta.x + point.x - before.x,
+            y: delta.y + point.y - before.y,
+        });
+        if self.warp_busy.replace(true) {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            loop {
+                let Some(session) = weak.upgrade() else {
+                    return;
+                };
+                if session.done.get() {
+                    session.warp_busy.set(false);
+                    return;
+                }
+                let delta = session.warp_delta.replace(Point::default());
+                if delta == Point::default() {
+                    session.warp_busy.set(false);
+                    return;
+                }
+                let result = async {
+                    let target = if session.edit_position.is_some() {
+                        let pointer = session.bridge.pointer().await?;
+                        Point {
+                            x: pointer.x + delta.x,
+                            y: pointer.y + delta.y,
+                        }
+                    } else {
+                        session.pointer.get()
+                    };
+                    session
+                        .bridge
+                        .call("WarpPointer", Some(&(target.x, target.y).to_variant()))
+                        .await?;
+                    Ok::<(), anyhow::Error>(())
+                }
+                .await;
+                if let Err(error) = result {
+                    eprintln!("Snapwell: 移动光标失败：{error:#}");
+                    session.warp_busy.set(false);
+                    return;
+                }
+            }
+        });
+    }
+
+    pub fn set_replay_handler(&self, callback: impl Fn(i32) -> Option<ReplayFrame> + 'static) {
+        *self.replay.borrow_mut() = Some(Box::new(callback));
+    }
+    pub fn frame_scale(&self) -> f64 {
+        self.frame_scale.get()
+    }
+    pub fn frame_origin(&self) -> Point {
+        self.frame_origin.get()
+    }
+
+    fn replay_frame(self: &Rc<Self>, direction: i32) {
+        self.commit_pending();
+        let frame = self
+            .replay
+            .borrow()
+            .as_ref()
+            .and_then(|callback| callback(direction));
+        if let Some(frame) = frame {
+            if let Err(error) = self.apply_frame(frame) {
+                eprintln!("Snapwell: 回放失败：{error:#}");
+            } else if self.selection.get().is_none() {
+                self.update_hover();
+            }
+        }
+    }
+
+    fn apply_frame(&self, frame: ReplayFrame) -> Result<()> {
+        anyhow::ensure!(
+            frame.scale.is_finite()
+                && frame.scale > 0.0
+                && frame.origin.x.is_finite()
+                && frame.origin.y.is_finite(),
+            "历史图像坐标无效"
+        );
+        let surface = frame.document.render_surface()?;
+        let pixels = surface_image(&surface)?;
+        let selection = frame
+            .rect
+            .and_then(|rect| rect.to_pixels(Point::default(), 1.0, pixels.width(), pixels.height()))
+            .map(|(x, y, w, h)| Rect {
+                x: frame.origin.x + x as f64 / frame.scale,
+                y: frame.origin.y + y as f64 / frame.scale,
+                width: w as f64 / frame.scale,
+                height: h as f64 / frame.scale,
+            });
+        self.replaying
+            .set(!Arc::ptr_eq(&self.live_image, &frame.document.image));
+        self.frame_scale.set(frame.scale);
+        self.frame_origin.set(frame.origin);
+        *self.document.borrow_mut() = frame.document;
+        *self.surface.borrow_mut() = surface;
+        *self.pixels.borrow_mut() = pixels;
+        self.selection.set(selection);
+        self.hover.set(None);
+        self.drag.set(None);
+        self.pending.borrow_mut().take();
+        self.editing.set(None);
+        self.edit_start.borrow_mut().take();
+        self.polyline.set(false);
+        self.redraw();
+        Ok(())
+    }
+
+    fn frame_bounds(&self) -> Rect {
+        let document = self.document.borrow();
+        Rect {
+            x: self.frame_origin.get().x,
+            y: self.frame_origin.get().y,
+            width: document.image.width() as f64 / self.frame_scale.get(),
+            height: document.image.height() as f64 / self.frame_scale.get(),
+        }
     }
 
     fn toolbar(self: &Rc<Self>) -> gtk::Box {
@@ -325,32 +778,32 @@ impl CaptureSession {
             button.connect_toggled(move |button| {
                 if button.is_active() {
                     if let Some(s) = weak.upgrade() {
-                        s.commit_pending();
-                        s.tool.set(tool);
-                        s.redraw();
+                        s.set_tool(tool);
                     }
                 }
             });
             tools.insert(&button, -1);
+            self.tool_buttons.borrow_mut().push((tool, button));
         }
         bar.append(&tools);
         let properties = gtk::Box::new(gtk::Orientation::Horizontal, 5);
-        let color = gtk::ColorDialogButton::new(Some(gtk::ColorDialog::new()));
-        color.set_rgba(&gdk::RGBA::new(0.95, 0.15, 0.2, 1.0));
+        let color = gtk::Button::with_label("颜色…");
         color.set_tooltip_text(Some("画笔颜色"));
         let weak = Rc::downgrade(self);
-        color.connect_rgba_notify(move |button| {
+        color.connect_clicked(move |_| {
             if let Some(s) = weak.upgrade() {
-                let c = button.rgba();
-                s.color.set([
-                    c.red() as f64,
-                    c.green() as f64,
-                    c.blue() as f64,
-                    c.alpha() as f64,
-                ]);
+                s.choose_color();
             }
         });
         properties.append(&color);
+        let font = gtk::Button::with_label("字体…");
+        let weak = Rc::downgrade(self);
+        font.connect_clicked(move |_| {
+            if let Some(s) = weak.upgrade() {
+                s.choose_font();
+            }
+        });
+        properties.append(&font);
         for (label, default, min, max, kind) in [
             ("粗细", 3.0, 1.0, 100.0, 0),
             ("字号", 24.0, 6.0, 256.0, 1),
@@ -370,18 +823,30 @@ impl CaptureSession {
                         2 => s.text_rotation.set(spin.value()),
                         _ => s.strength.set(spin.value() as f32),
                     }
+                    s.update_pending_style();
                 }
             });
             properties.append(&spin);
+            self.spins.borrow_mut().push((kind, spin));
         }
         let fill = gtk::CheckButton::with_label("填充 / 区域橡皮");
         let weak = Rc::downgrade(self);
         fill.connect_toggled(move |b| {
             if let Some(s) = weak.upgrade() {
                 s.fill.set(b.is_active());
+                s.update_pending_style();
             }
         });
         properties.append(&fill);
+        self.fill_buttons.borrow_mut().push(fill);
+        let brush = gtk::CheckButton::with_label("自由涂抹模糊 / 马赛克");
+        let weak = Rc::downgrade(self);
+        brush.connect_toggled(move |button| {
+            if let Some(s) = weak.upgrade() {
+                s.brush.set(button.is_active());
+            }
+        });
+        properties.append(&brush);
         bar.append(&properties);
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 5);
         for (label, redo) in [("撤销", false), ("重做", true)] {
@@ -389,12 +854,7 @@ impl CaptureSession {
             let weak = Rc::downgrade(self);
             button.connect_clicked(move |_| {
                 if let Some(s) = weak.upgrade() {
-                    if redo {
-                        s.document.borrow_mut().redo();
-                    } else {
-                        s.document.borrow_mut().undo();
-                    }
-                    s.refresh();
+                    s.undo(redo);
                 }
             });
             row.append(&button);
@@ -424,6 +884,77 @@ impl CaptureSession {
         bar
     }
 
+    fn try_edit_at(&self, point: Point) -> bool {
+        let Some(selection) = self.selection.get() else {
+            return false;
+        };
+        if !selection.contains(point)
+            || selection_edges(selection, point, 8.0) != (0, 0)
+            || (self.tool.get() != Tool::Select && self.editing.get().is_none())
+        {
+            return false;
+        }
+        let pixel = self.pixel_point(point);
+        let tolerance = 6.0 * self.frame_scale.get();
+        let current = self.editing.get().and_then(|index| {
+            self.pending
+                .borrow()
+                .as_ref()
+                .filter(|a| annotation_hit(a, pixel, tolerance))
+                .map(|a| (index, a.clone()))
+        });
+        let found = current.or_else(|| {
+            self.document
+                .borrow()
+                .annotations
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(index, a)| {
+                    Some(*index) != self.editing.get() && annotation_hit(a, pixel, tolerance)
+                })
+                .map(|(index, a)| (index, a.clone()))
+        });
+        let Some((index, annotation)) = found else {
+            return false;
+        };
+        if self.editing.get() != Some(index) {
+            self.commit_pending();
+            self.set_tool(annotation.tool);
+            self.editing.set(Some(index));
+            *self.pending.borrow_mut() = Some(annotation.clone());
+            self.refresh();
+        }
+        self.color.set(annotation.color);
+        self.pen_width.set(annotation.width);
+        self.font_size.set(annotation.font_size);
+        self.text_rotation.set(annotation.rotation);
+        self.fill.set(annotation.fill);
+        self.strength.set(annotation.strength);
+        *self.font.borrow_mut() = annotation.font.clone();
+        for (kind, spin) in self.spins.borrow().iter() {
+            spin.set_value(match kind {
+                0 => annotation.width,
+                1 => annotation.font_size,
+                2 => annotation.rotation,
+                _ => annotation.strength as f64,
+            });
+        }
+        for button in self.fill_buttons.borrow().iter() {
+            button.set_active(annotation.fill);
+        }
+        *self.edit_start.borrow_mut() = Some(annotation.clone());
+        let bounds = annotation_bounds(&annotation);
+        let (h, v) = selection_edges(bounds, pixel, tolerance);
+        self.drag.set(Some(if h != 0 || v != 0 {
+            Drag::EditResize(bounds, h, v)
+        } else {
+            Drag::Edit
+        }));
+        self.redraw();
+        true
+    }
+
     fn attach_input(self: &Rc<Self>, area: &gtk::DrawingArea, monitor: &Monitor) {
         let motion = gtk::EventControllerMotion::new();
         let weak = Rc::downgrade(self);
@@ -434,6 +965,9 @@ impl CaptureSession {
                     x: x + m.x,
                     y: y + m.y,
                 };
+                if s.done.get() || s.suspended.get() {
+                    return;
+                }
                 s.pointer.set(p);
                 if s.polyline.get() {
                     if let Some(a) = s.pending.borrow_mut().as_mut() {
@@ -442,15 +976,7 @@ impl CaptureSession {
                         }
                     }
                 }
-                if s.selection.get().is_none() {
-                    s.hover.set(
-                        s.info
-                            .windows
-                            .iter()
-                            .find(|w| w.rect().contains(p))
-                            .map(|w| w.rect()),
-                    );
-                }
+                s.update_hover();
                 s.redraw();
             }
         });
@@ -461,12 +987,24 @@ impl CaptureSession {
         let m = monitor.clone();
         gesture.connect_drag_begin(move |_, x, y| {
             if let Some(s) = weak.upgrade() {
+                if s.done.get() || s.suspended.get() {
+                    return;
+                }
                 let p = Point {
                     x: x + m.x,
                     y: y + m.y,
                 };
                 s.start.set(p);
                 s.pointer.set(p);
+                if s.selection.get().is_none() {
+                    s.update_hover();
+                }
+                if s.try_edit_at(p) {
+                    return;
+                }
+                if s.editing.get().is_some() {
+                    s.commit_pending();
+                }
                 if s.tool.get() != Tool::Select && s.selection.get().is_some_and(|r| r.contains(p))
                 {
                     if s.tool.get() == Tool::Text {
@@ -482,10 +1020,17 @@ impl CaptureSession {
                     } else {
                         *s.pending.borrow_mut() = Some(Annotation {
                             tool: s.tool.get(),
-                            points: vec![pixel, pixel],
+                            points: if s.brush.get()
+                                && matches!(s.tool.get(), Tool::Mosaic | Tool::Blur)
+                            {
+                                vec![pixel, pixel, pixel]
+                            } else {
+                                vec![pixel, pixel]
+                            },
                             color: s.color.get(),
                             width: s.pen_width.get(),
                             font_size: s.font_size.get(),
+                            font: s.font.borrow().clone(),
                             rotation: s.text_rotation.get(),
                             fill: s.fill.get(),
                             strength: s.strength.get(),
@@ -525,6 +1070,10 @@ impl CaptureSession {
                 } else {
                     Drag::Select(p)
                 };
+                if matches!(drag, Drag::Select(_)) {
+                    s.selection.set(None);
+                    s.update_hover();
+                }
                 s.drag.set(Some(drag));
             }
         });
@@ -544,7 +1093,10 @@ impl CaptureSession {
                     } else if !s.polyline.get() {
                         s.commit_pending();
                     }
-                } else if s.tool.get() == Tool::Select && x.abs() + y.abs() < 2.0 {
+                } else if s.editing.get().is_none()
+                    && s.tool.get() == Tool::Select
+                    && x.abs() + y.abs() < 2.0
+                {
                     if let Some(r) = s.hover.get() {
                         s.selection.set(Some(r));
                     }
@@ -565,11 +1117,14 @@ impl CaptureSession {
         let weak = Rc::downgrade(self);
         right.connect_pressed(move |_, _, _, _| {
             if let Some(s) = weak.upgrade() {
+                if s.done.get() || s.suspended.get() {
+                    return;
+                }
                 if s.pending.borrow().is_some() {
                     s.commit_pending();
                 } else if s.selection.get().is_some() {
                     s.selection.set(None);
-                    s.tool.set(Tool::Select);
+                    s.set_tool(Tool::Select);
                     s.redraw();
                 } else {
                     s.close();
@@ -592,7 +1147,15 @@ impl CaptureSession {
         double.connect_pressed(move |_, n, _, _| {
             if n == 2 {
                 if let Some(s) = weak.upgrade() {
-                    if s.tool.get() == Tool::Select {
+                    if s.editing.get().is_some() {
+                        if s.pending
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|a| a.tool == Tool::Text)
+                        {
+                            s.text_dialog(s.pointer.get());
+                        }
+                    } else if s.tool.get() == Tool::Select {
                         s.complete("clipboard");
                     }
                 }
@@ -604,6 +1167,7 @@ impl CaptureSession {
         scroll.connect_scroll(move |_, _, dy| {
             if let Some(s) = weak.upgrade() {
                 s.pen_width.set((s.pen_width.get() - dy).clamp(1.0, 100.0));
+                s.update_pending_style();
             }
             glib::Propagation::Stop
         });
@@ -611,6 +1175,9 @@ impl CaptureSession {
     }
 
     fn drag_update(&self, dx: f64, dy: f64) {
+        if self.done.get() || self.suspended.get() {
+            return;
+        }
         let start = self.start.get();
         let p = Point {
             x: start.x + dx,
@@ -646,10 +1213,54 @@ impl CaptureSession {
                 if let Some(a) = self.pending.borrow_mut().as_mut() {
                     if matches!(a.tool, Tool::Pencil | Tool::Highlight)
                         || a.tool == Tool::Eraser && !a.fill
+                        || matches!(a.tool, Tool::Mosaic | Tool::Blur) && a.points.len() > 2
                     {
                         a.points.push(point);
                     } else if let Some(last) = a.points.last_mut() {
                         *last = point;
+                    }
+                }
+            }
+            Some(Drag::Edit) => {
+                if let (Some(original), Some(pending)) = (
+                    self.edit_start.borrow().as_ref(),
+                    self.pending.borrow_mut().as_mut(),
+                ) {
+                    pending.points = original
+                        .points
+                        .iter()
+                        .map(|p| Point {
+                            x: p.x + dx * self.frame_scale.get(),
+                            y: p.y + dy * self.frame_scale.get(),
+                        })
+                        .collect();
+                }
+            }
+            Some(Drag::EditResize(original, h, v)) => {
+                let resized = resize_rect(
+                    original,
+                    h,
+                    v,
+                    dx * self.frame_scale.get(),
+                    dy * self.frame_scale.get(),
+                    1.0,
+                );
+                if let (Some(before), Some(pending)) = (
+                    self.edit_start.borrow().as_ref(),
+                    self.pending.borrow_mut().as_mut(),
+                ) {
+                    let sx = resized.width / original.width;
+                    let sy = resized.height / original.height;
+                    pending.points = before
+                        .points
+                        .iter()
+                        .map(|p| Point {
+                            x: resized.x + (p.x - original.x) * sx,
+                            y: resized.y + (p.y - original.y) * sy,
+                        })
+                        .collect();
+                    if pending.tool == Tool::Text {
+                        pending.font_size = (before.font_size * sx.min(sy)).max(1.0);
                     }
                 }
             }
@@ -663,14 +1274,28 @@ impl CaptureSession {
         cr.set_source_rgb(0.14, 0.14, 0.14);
         cr.paint()?;
         cr.translate(
-            self.info.origin.x - monitor.x,
-            self.info.origin.y - monitor.y,
+            self.frame_origin.get().x - monitor.x,
+            self.frame_origin.get().y - monitor.y,
         );
-        cr.scale(1.0 / self.info.scale, 1.0 / self.info.scale);
+        cr.scale(1.0 / self.frame_scale.get(), 1.0 / self.frame_scale.get());
         cr.set_source_surface(&*self.surface.borrow(), 0.0, 0.0)?;
         cr.paint()?;
         if let Some(pending) = self.pending.borrow().as_ref() {
             paint_preview(cr, &self.surface.borrow(), pending)?;
+            if self.editing.get().is_some() {
+                let bounds = annotation_bounds(pending);
+                let handle = 4.0 * self.frame_scale.get();
+                cr.set_source_rgba(0.2, 0.7, 1.0, 1.0);
+                cr.set_line_width(self.frame_scale.get());
+                cr.rectangle(bounds.x, bounds.y, bounds.width, bounds.height);
+                cr.stroke()?;
+                for x in [bounds.x, bounds.x + bounds.width] {
+                    for y in [bounds.y, bounds.y + bounds.height] {
+                        cr.rectangle(x - handle, y - handle, handle * 2.0, handle * 2.0);
+                        cr.fill()?;
+                    }
+                }
+            }
         }
         cr.restore()?;
         cr.save()?;
@@ -700,8 +1325,8 @@ impl CaptureSession {
             }
             let text = format!(
                 "{} × {}",
-                (r.width * self.info.scale).round() as i64,
-                (r.height * self.info.scale).round() as i64
+                (r.width * self.frame_scale.get()).round() as i64,
+                (r.height * self.frame_scale.get()).round() as i64
             );
             cr.set_source_rgba(0.08, 0.08, 0.08, 0.9);
             cr.rectangle(r.x, r.y.max(monitor.y + 24.0) - 24.0, 170.0, 23.0);
@@ -769,8 +1394,8 @@ impl CaptureSession {
 
     fn pixel_point(&self, p: Point) -> Point {
         Point {
-            x: (p.x - self.info.origin.x) * self.info.scale,
-            y: (p.y - self.info.origin.y) * self.info.scale,
+            x: (p.x - self.frame_origin.get().x) * self.frame_scale.get(),
+            y: (p.y - self.frame_origin.get().y) * self.frame_scale.get(),
         }
     }
 
@@ -783,6 +1408,14 @@ impl CaptureSession {
             .left_margin(8)
             .right_margin(8)
             .build();
+        if let Some(annotation) = self
+            .pending
+            .borrow()
+            .as_ref()
+            .filter(|a| a.tool == Tool::Text)
+        {
+            text.buffer().set_text(&annotation.text);
+        }
         let scroll = gtk::ScrolledWindow::builder()
             .min_content_width(360)
             .min_content_height(140)
@@ -800,23 +1433,35 @@ impl CaptureSession {
         let weak = Rc::downgrade(self);
         dialog.connect_response(None, move |_, response| {
             if let Some(s) = weak.upgrade() {
-                s.suspended.set(false);
                 if response == "add" && !s.done.get() {
                     let buffer = text.buffer();
                     let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false);
                     if !text.trim().is_empty() {
-                        s.document.borrow_mut().push(Annotation {
+                        let mut annotation = Annotation {
                             tool: Tool::Text,
                             points: vec![s.pixel_point(position)],
                             text: text.into(),
                             color: s.color.get(),
                             font_size: s.font_size.get(),
+                            font: s.font.borrow().clone(),
                             rotation: s.text_rotation.get(),
                             ..Default::default()
-                        });
+                        };
+                        if let Some(previous) =
+                            s.pending.borrow().as_ref().filter(|a| a.tool == Tool::Text)
+                        {
+                            annotation.points = previous.points.clone();
+                        }
+                        if s.editing.get().is_some() {
+                            *s.pending.borrow_mut() = Some(annotation);
+                            s.commit_pending();
+                        } else {
+                            s.document.borrow_mut().push(annotation);
+                        }
                         s.refresh();
                     }
                 }
+                s.resume();
             }
         });
         dialog.present(self.parent().as_ref());
@@ -853,6 +1498,15 @@ impl CaptureSession {
                 }
             }
             gdk::Key::Return | gdk::Key::KP_Enter => self.complete("clipboard"),
+            gdk::Key::space => {
+                let visible = !self.toolbar_visible.get();
+                self.toolbar_visible.set(visible);
+                for toolbar in self.toolbars.borrow().iter() {
+                    toolbar.set_visible(visible);
+                }
+            }
+            gdk::Key::comma => self.replay_frame(-1),
+            gdk::Key::period => self.replay_frame(1),
             gdk::Key::c | gdk::Key::C if ctrl => self.complete("clipboard"),
             gdk::Key::s | gdk::Key::S if ctrl => {
                 self.complete(if shift { "quick-save" } else { "file-dialog" })
@@ -860,16 +1514,10 @@ impl CaptureSession {
             gdk::Key::t | gdk::Key::T if ctrl => self.complete("pin"),
             gdk::Key::p | gdk::Key::P if ctrl => self.complete("printer"),
             gdk::Key::z | gdk::Key::Z if ctrl => {
-                if shift {
-                    self.document.borrow_mut().redo();
-                } else {
-                    self.document.borrow_mut().undo();
-                }
-                self.refresh();
+                self.undo(shift);
             }
             gdk::Key::y | gdk::Key::Y if ctrl => {
-                self.document.borrow_mut().redo();
-                self.refresh();
+                self.undo(true);
             }
             gdk::Key::a | gdk::Key::A if ctrl => {
                 let p = self.pointer.get();
@@ -879,12 +1527,7 @@ impl CaptureSession {
                     .iter()
                     .find(|m| m.rect().contains(p))
                     .map(Monitor::rect);
-                let full = Rect {
-                    x: self.info.origin.x,
-                    y: self.info.origin.y,
-                    width: self.info.width as f64 / self.info.scale,
-                    height: self.info.height as f64 / self.info.scale,
-                };
+                let full = self.frame_bounds();
                 self.selection.set(if self.selection.get() == current {
                     Some(full)
                 } else {
@@ -911,28 +1554,23 @@ impl CaptureSession {
                 });
             }
             gdk::Key::b | gdk::Key::B => {
-                self.commit_pending();
-                self.tool.set(Tool::Pencil);
+                self.set_tool(Tool::Pencil);
             }
             gdk::Key::t | gdk::Key::T => {
-                self.commit_pending();
-                self.tool.set(Tool::Text);
+                self.set_tool(Tool::Text);
             }
             gdk::Key::r | gdk::Key::R => {
-                self.commit_pending();
-                self.tool.set(if shift {
+                self.set_tool(if shift {
                     Tool::Ellipse
                 } else {
                     Tool::Rectangle
                 });
             }
             gdk::Key::e | gdk::Key::E => {
-                self.commit_pending();
-                self.tool.set(Tool::Eraser);
+                self.set_tool(Tool::Eraser);
             }
             gdk::Key::Tab => {
-                self.commit_pending();
-                self.tool.set(match self.tool.get() {
+                self.set_tool(match self.tool.get() {
                     Tool::Rectangle => Tool::Ellipse,
                     Tool::Ellipse => Tool::Rectangle,
                     Tool::Line => Tool::Arrow,
@@ -940,8 +1578,14 @@ impl CaptureSession {
                     other => other,
                 });
             }
-            gdk::Key::_1 => self.pen_width.set((self.pen_width.get() - 1.0).max(1.0)),
-            gdk::Key::_2 => self.pen_width.set((self.pen_width.get() + 1.0).min(100.0)),
+            gdk::Key::_1 => {
+                self.pen_width.set((self.pen_width.get() - 1.0).max(1.0));
+                self.update_pending_style();
+            }
+            gdk::Key::_2 => {
+                self.pen_width.set((self.pen_width.get() + 1.0).min(100.0));
+                self.update_pending_style();
+            }
             gdk::Key::w
             | gdk::Key::W
             | gdk::Key::a
@@ -950,36 +1594,33 @@ impl CaptureSession {
             | gdk::Key::S
             | gdk::Key::d
             | gdk::Key::D => {
-                let mut p = self.pointer.get();
-                let step = 1.0 / self.info.scale;
-                match key {
-                    gdk::Key::w | gdk::Key::W => p.y -= step,
-                    gdk::Key::s | gdk::Key::S => p.y += step,
-                    gdk::Key::a | gdk::Key::A => p.x -= step,
-                    _ => p.x += step,
+                let step = 1.0 / self.frame_scale.get();
+                let (dx, dy) = match key {
+                    gdk::Key::w | gdk::Key::W => (0.0, -step),
+                    gdk::Key::s | gdk::Key::S => (0.0, step),
+                    gdk::Key::a | gdk::Key::A => (-step, 0.0),
+                    _ => (step, 0.0),
                 };
-                self.pointer.set(p);
-                self.magnifier.set(true);
-                self.redraw();
+                self.nudge_pointer(dx, dy);
             }
             gdk::Key::Left | gdk::Key::Right | gdk::Key::Up | gdk::Key::Down => {
-                if let Some(mut r) = self.selection.get() {
-                    let s = 1.0 / self.info.scale;
+                if let Some(r) = self.selection.get() {
+                    let s = 1.0 / self.frame_scale.get();
                     let (dx, dy) = match key {
                         gdk::Key::Left => (-s, 0.0),
                         gdk::Key::Right => (s, 0.0),
                         gdk::Key::Up => (0.0, -s),
                         _ => (0.0, s),
                     };
-                    if ctrl || shift {
-                        let sign = if shift { -1.0 } else { 1.0 };
-                        r.width = (r.width + dx.abs() * sign).max(s);
-                        r.height = (r.height + dy.abs() * sign).max(s);
-                    } else {
-                        r.x += dx;
-                        r.y += dy;
-                    }
-                    self.selection.set(Some(r));
+                    self.selection.set(Some(nudge_rect(
+                        r,
+                        dx,
+                        dy,
+                        ctrl,
+                        shift,
+                        s,
+                        self.frame_bounds(),
+                    )));
                     self.redraw();
                 }
             }
@@ -989,14 +1630,30 @@ impl CaptureSession {
     }
 
     fn commit_pending(&self) {
-        if let Some(annotation) = self.pending.borrow_mut().take() {
-            self.document.borrow_mut().push(annotation);
+        let annotation = self.pending.borrow_mut().take();
+        if let Some(annotation) = annotation {
+            if let Some(index) = self.editing.replace(None) {
+                if let Err(error) = self
+                    .document
+                    .borrow_mut()
+                    .replace_annotation(index, annotation)
+                {
+                    eprintln!("Snapwell: {error:#}");
+                }
+            } else {
+                self.document.borrow_mut().push(annotation);
+            }
+            self.edit_start.borrow_mut().take();
             self.polyline.set(false);
             self.refresh();
         }
     }
     fn refresh(&self) {
-        match self.document.borrow().render_surface() {
+        match self
+            .document
+            .borrow()
+            .render_surface_skipping(self.editing.get())
+        {
             Ok(surface) => {
                 if let Ok(pixels) = surface_image(&surface) {
                     *self.pixels.borrow_mut() = pixels;
@@ -1021,13 +1678,22 @@ impl CaptureSession {
             .context("请先选择截图区域")?;
         let (x, y, w, h) = rect
             .to_pixels(
-                self.info.origin,
-                self.info.scale,
-                self.info.width,
-                self.info.height,
+                self.frame_origin.get(),
+                self.frame_scale.get(),
+                self.document.borrow().image.width(),
+                self.document.borrow().image.height(),
             )
             .context("截图区域为空")?;
         let original = self.document.borrow();
+        if x == 0 && y == 0 && w == original.image.width() && h == original.image.height() {
+            return Ok((
+                original.clone(),
+                self.edit_position.unwrap_or(Point {
+                    x: rect.x,
+                    y: rect.y,
+                }),
+            ));
+        }
         let image = image::imageops::crop_imm(original.image.as_ref(), x, y, w, h).to_image();
         let mut doc = Document::new(image);
         doc.annotations = original.annotations.clone();
@@ -1065,12 +1731,15 @@ impl CaptureSession {
         }
     }
     pub fn close(&self) {
-        if self.done.replace(true) {
-            return;
-        }
-        for window in self.windows.borrow().iter() {
+        self.done.set(true);
+        for window in self.windows.borrow_mut().drain(..) {
             window.destroy();
         }
+        self.areas.borrow_mut().clear();
+        self.toolbars.borrow_mut().clear();
+        self.tool_buttons.borrow_mut().clear();
+        self.spins.borrow_mut().clear();
+        self.fill_buttons.borrow_mut().clear();
     }
     pub fn is_done(&self) -> bool {
         self.done.get()
@@ -1078,11 +1747,28 @@ impl CaptureSession {
     pub fn rect(&self) -> Option<Rect> {
         self.selection.get().or(self.hover.get())
     }
+    pub fn pixel_rect(&self) -> Option<Rect> {
+        let document = self.document.borrow();
+        self.rect()?
+            .to_pixels(
+                self.frame_origin.get(),
+                self.frame_scale.get(),
+                document.image.width(),
+                document.image.height(),
+            )
+            .map(|(x, y, w, h)| Rect {
+                x: x as f64,
+                y: y as f64,
+                width: w as f64,
+                height: h as f64,
+            })
+    }
     pub fn full_document(&self) -> Document {
         self.document.borrow().clone()
     }
-    pub fn resume(&self) {
+    pub fn resume(self: &Rc<Self>) {
         self.suspended.set(false);
+        self.schedule_focus_check();
     }
     pub fn parent(&self) -> Option<gtk::Window> {
         self.windows
@@ -1091,5 +1777,430 @@ impl CaptureSession {
             .find(|w| w.is_active())
             .cloned()
             .or_else(|| self.windows.borrow().first().cloned())
+    }
+}
+
+fn selection_edges(rect: Rect, point: Point, tolerance: f64) -> (i32, i32) {
+    if point.x < rect.x - tolerance
+        || point.y < rect.y - tolerance
+        || point.x > rect.x + rect.width + tolerance
+        || point.y > rect.y + rect.height + tolerance
+    {
+        return (0, 0);
+    }
+    let horizontal = if (point.x - rect.x).abs() < tolerance {
+        -1
+    } else if (point.x - rect.x - rect.width).abs() < tolerance {
+        1
+    } else {
+        0
+    };
+    let vertical = if (point.y - rect.y).abs() < tolerance {
+        -1
+    } else if (point.y - rect.y - rect.height).abs() < tolerance {
+        1
+    } else {
+        0
+    };
+    (horizontal, vertical)
+}
+
+fn resize_rect(mut rect: Rect, h: i32, v: i32, dx: f64, dy: f64, minimum: f64) -> Rect {
+    if h < 0 {
+        let change = dx.min(rect.width - minimum);
+        rect.x += change;
+        rect.width -= change;
+    } else if h > 0 {
+        rect.width = (rect.width + dx).max(minimum);
+    }
+    if v < 0 {
+        let change = dy.min(rect.height - minimum);
+        rect.y += change;
+        rect.height -= change;
+    } else if v > 0 {
+        rect.height = (rect.height + dy).max(minimum);
+    }
+    rect
+}
+
+fn nudge_rect(
+    mut rect: Rect,
+    dx: f64,
+    dy: f64,
+    expand: bool,
+    shrink: bool,
+    step: f64,
+    bounds: Rect,
+) -> Rect {
+    if expand || shrink {
+        let sign = if shrink { -1.0 } else { 1.0 };
+        let h = if dx < 0.0 {
+            -1
+        } else if dx > 0.0 {
+            1
+        } else {
+            0
+        };
+        let v = if dy < 0.0 {
+            -1
+        } else if dy > 0.0 {
+            1
+        } else {
+            0
+        };
+        rect = resize_rect(rect, h, v, dx * sign, dy * sign, step);
+        rect = rect.intersect(bounds).unwrap_or(rect);
+    } else {
+        rect.x = (rect.x + dx).clamp(
+            bounds.x,
+            (bounds.x + bounds.width - rect.width).max(bounds.x),
+        );
+        rect.y = (rect.y + dy).clamp(
+            bounds.y,
+            (bounds.y + bounds.height - rect.height).max(bounds.y),
+        );
+    }
+    rect
+}
+
+fn annotation_bounds(annotation: &Annotation) -> Rect {
+    let first = annotation.points.first().copied().unwrap_or_default();
+    let mut bounds = if annotation.tool == Tool::Text {
+        let dimensions = (|| {
+            let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 1, 1).ok()?;
+            let context = cairo::Context::new(&surface).ok()?;
+            let layout = pangocairo::functions::create_layout(&context);
+            let mut font = pango::FontDescription::from_string(&annotation.font);
+            font.set_absolute_size(annotation.font_size * pango::SCALE as f64);
+            layout.set_font_description(Some(&font));
+            layout.set_text(&annotation.text);
+            Some(layout.pixel_size())
+        })()
+        .unwrap_or((annotation.font_size as i32, annotation.font_size as i32));
+        Rect {
+            x: first.x,
+            y: first.y,
+            width: dimensions.0.max(1) as f64,
+            height: dimensions.1.max(1) as f64,
+        }
+    } else {
+        let mut left = first.x;
+        let mut top = first.y;
+        let mut right = first.x;
+        let mut bottom = first.y;
+        for point in &annotation.points {
+            left = left.min(point.x);
+            top = top.min(point.y);
+            right = right.max(point.x);
+            bottom = bottom.max(point.y);
+        }
+        let padding = annotation.width / 2.0;
+        Rect {
+            x: left - padding,
+            y: top - padding,
+            width: (right - left + padding * 2.0).max(1.0),
+            height: (bottom - top + padding * 2.0).max(1.0),
+        }
+    };
+    if annotation.rotation != 0.0 {
+        let center = if annotation.tool == Tool::Text {
+            first
+        } else {
+            let last = annotation.points.last().copied().unwrap_or(first);
+            Point {
+                x: (first.x + last.x) / 2.0,
+                y: (first.y + last.y) / 2.0,
+            }
+        };
+        let angle = annotation.rotation.to_radians();
+        let mut rotated = Vec::with_capacity(4);
+        for x in [bounds.x, bounds.x + bounds.width] {
+            for y in [bounds.y, bounds.y + bounds.height] {
+                let dx = x - center.x;
+                let dy = y - center.y;
+                rotated.push(Point {
+                    x: center.x + dx * angle.cos() - dy * angle.sin(),
+                    y: center.y + dx * angle.sin() + dy * angle.cos(),
+                });
+            }
+        }
+        let left = rotated.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
+        let top = rotated.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
+        bounds = Rect {
+            x: left,
+            y: top,
+            width: rotated
+                .iter()
+                .map(|p| p.x)
+                .fold(f64::NEG_INFINITY, f64::max)
+                - left,
+            height: rotated
+                .iter()
+                .map(|p| p.y)
+                .fold(f64::NEG_INFINITY, f64::max)
+                - top,
+        };
+    }
+    bounds
+}
+
+fn annotation_hit(annotation: &Annotation, point: Point, tolerance: f64) -> bool {
+    if !annotation.is_valid() {
+        return false;
+    }
+    let bounds = annotation_bounds(annotation);
+    let expanded = Rect {
+        x: bounds.x - tolerance,
+        y: bounds.y - tolerance,
+        width: bounds.width + tolerance * 2.0,
+        height: bounds.height + tolerance * 2.0,
+    };
+    if !expanded.contains(point) {
+        return false;
+    }
+    if annotation.tool == Tool::Text
+        || annotation.fill
+        || matches!(annotation.tool, Tool::Mosaic | Tool::Blur) && annotation.points.len() <= 2
+    {
+        return true;
+    }
+    let point = if annotation.rotation != 0.0 {
+        let first = annotation.points[0];
+        let last = annotation.points.last().copied().unwrap_or(first);
+        let center = Point {
+            x: (first.x + last.x) / 2.0,
+            y: (first.y + last.y) / 2.0,
+        };
+        let angle = -annotation.rotation.to_radians();
+        let dx = point.x - center.x;
+        let dy = point.y - center.y;
+        Point {
+            x: center.x + dx * angle.cos() - dy * angle.sin(),
+            y: center.y + dx * angle.sin() + dy * angle.cos(),
+        }
+    } else {
+        point
+    };
+    if matches!(annotation.tool, Tool::Rectangle | Tool::Ellipse) {
+        let first = annotation.points[0];
+        let last = annotation.points.last().copied().unwrap_or(first);
+        let rect = Rect::from_points(first, last);
+        if annotation.tool == Tool::Rectangle {
+            return selection_edges(rect, point, tolerance + annotation.width / 2.0) != (0, 0);
+        }
+        if rect.width <= 0.0 || rect.height <= 0.0 {
+            return false;
+        }
+        let radius = (((point.x - rect.x - rect.width / 2.0) / (rect.width / 2.0)).powi(2)
+            + ((point.y - rect.y - rect.height / 2.0) / (rect.height / 2.0)).powi(2))
+        .sqrt();
+        return (radius - 1.0).abs() * rect.width.min(rect.height) / 2.0
+            <= tolerance + annotation.width / 2.0;
+    }
+    annotation.points.windows(2).any(|points| {
+        segment_distance(point, points[0], points[1]) <= tolerance + annotation.width / 2.0
+    })
+}
+
+fn segment_distance(point: Point, a: Point, b: Point) -> f64 {
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let length = dx * dx + dy * dy;
+    let amount = if length == 0.0 {
+        0.0
+    } else {
+        (((point.x - a.x) * dx + (point.y - a.y) * dy) / length).clamp(0.0, 1.0)
+    };
+    (point.x - a.x - amount * dx).hypot(point.y - a.y - amount * dy)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn arrows_resize_the_requested_edge_by_one_capture_pixel() {
+        let bounds = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+        };
+        let rect = Rect {
+            x: 10.0,
+            y: 20.0,
+            width: 30.0,
+            height: 40.0,
+        };
+        let step = 0.6;
+        let left = nudge_rect(rect, -step, 0.0, true, false, step, bounds);
+        assert!((left.x - 9.4).abs() < 1e-8 && (left.width - 30.6).abs() < 1e-8);
+        let shrink_left = nudge_rect(rect, -step, 0.0, false, true, step, bounds);
+        assert!((shrink_left.x - 10.6).abs() < 1e-8 && (shrink_left.width - 29.4).abs() < 1e-8);
+        let right = nudge_rect(rect, step, 0.0, true, false, step, bounds);
+        assert_eq!(right.x, 10.0);
+        assert!((right.width - 30.6).abs() < 1e-8);
+        let up = nudge_rect(rect, 0.0, -step, true, false, step, bounds);
+        assert!((up.y - 19.4).abs() < 1e-8 && (up.height - 40.6).abs() < 1e-8);
+    }
+
+    #[test]
+    fn shape_hit_testing_distinguishes_outline_from_empty_rectangle_interior() {
+        let annotation = Annotation {
+            tool: Tool::Rectangle,
+            points: vec![Point { x: 10.0, y: 10.0 }, Point { x: 80.0, y: 60.0 }],
+            ..Default::default()
+        };
+        assert!(annotation_hit(&annotation, Point { x: 12.0, y: 30.0 }, 3.0));
+        assert!(!annotation_hit(
+            &annotation,
+            Point { x: 40.0, y: 30.0 },
+            3.0
+        ));
+        let filled = Annotation {
+            fill: true,
+            ..annotation
+        };
+        assert!(annotation_hit(&filled, Point { x: 40.0, y: 30.0 }, 3.0));
+    }
+
+    #[test]
+    fn a_one_pixel_selection_cannot_be_shrunk_away() {
+        let rect = Rect {
+            x: 5.0,
+            y: 5.0,
+            width: 0.6,
+            height: 0.6,
+        };
+        let bounds = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 10.0,
+            height: 10.0,
+        };
+        let shrunk = nudge_rect(rect, -0.6, 0.0, false, true, 0.6, bounds);
+        for (actual, expected) in [
+            (shrunk.x, rect.x),
+            (shrunk.y, rect.y),
+            (shrunk.width, rect.width),
+            (shrunk.height, rect.height),
+        ] {
+            assert!((actual - expected).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the isolated GNOME Shell session and Snapwell extension"]
+    fn native_capture_replay_pointer_and_cancel() -> Result<()> {
+        anyhow::ensure!(
+            std::env::var("SNAPWELL_TEST_SESSION").as_deref() == Ok("1"),
+            "运行 scripts/test-session.sh 以隔离用户桌面"
+        );
+        gtk::init()?;
+        adw::init()?;
+        glib::MainContext::default().block_on(async {
+            let app = adw::Application::builder()
+                .application_id("org.snapwell.Snapwell")
+                .build();
+            app.register(None::<&gio::Cancellable>)?;
+            let settings = crate::settings::load(None)?;
+            let bridge = Bridge::connect().await?;
+            let info = bridge.capture(false).await?;
+            let document = Document::open(&info.path)?;
+            bridge.release(&info.id).await;
+            let source = document.image.clone();
+            let scale = info.scale;
+            let origin = info.origin;
+            let full = Rect {
+                x: origin.x,
+                y: origin.y,
+                width: info.width as f64 / scale,
+                height: info.height as f64 / scale,
+            };
+            let session = CaptureSession::new(
+                &app,
+                bridge.clone(),
+                &settings,
+                info.clone(),
+                document,
+                SnipOptions::default(),
+                Some(full),
+                None,
+                Box::new(|_, _, _, _| {}),
+            )?;
+            assert!(Arc::ptr_eq(&session.selected_document()?.0.image, &source));
+            let before = bridge.pointer().await?;
+            session.pointer.set(before);
+            session.frame_scale.set(5.0 / 3.0);
+            session.key(gdk::Key::d, gdk::ModifierType::empty());
+            glib::timeout_future(Duration::from_millis(80)).await;
+            let after = bridge.pointer().await?;
+            assert!(
+                (after.x - before.x - 0.6).abs() < 0.03,
+                "fractional pointer movement: before={before:?},after={after:?}"
+            );
+            session.frame_scale.set(scale);
+            let live = ReplayFrame {
+                document: session.full_document(),
+                rect: session.pixel_rect(),
+                scale,
+                origin,
+            };
+            let historical = ReplayFrame {
+                document: Document::new(image::RgbaImage::from_pixel(
+                    64,
+                    40,
+                    image::Rgba([30, 40, 50, 255]),
+                )),
+                rect: Some(Rect {
+                    x: 8.0,
+                    y: 6.0,
+                    width: 20.0,
+                    height: 12.0,
+                }),
+                scale: 2.0,
+                origin: Point { x: 10.0, y: 20.0 },
+            };
+            session.set_replay_handler(move |direction| {
+                if direction < 0 {
+                    Some(historical.clone())
+                } else {
+                    Some(live.clone())
+                }
+            });
+            session.key(gdk::Key::comma, gdk::ModifierType::empty());
+            assert!(session.replaying.get());
+            assert_eq!(session.frame_scale(), 2.0);
+            assert_eq!(session.selected_document()?.0.image.dimensions(), (20, 12));
+            assert_eq!(
+                session.pixel_rect(),
+                Some(Rect {
+                    x: 8.0,
+                    y: 6.0,
+                    width: 20.0,
+                    height: 12.0
+                })
+            );
+            session.key(gdk::Key::period, gdk::ModifierType::empty());
+            assert!(!session.replaying.get());
+            assert!(Arc::ptr_eq(&session.full_document().image, &source));
+            let weak = Rc::downgrade(&session);
+            glib::timeout_add_local_full(Duration::ZERO, glib::Priority::HIGH, move || {
+                if let Some(session) = weak.upgrade() {
+                    session.close();
+                }
+                glib::ControlFlow::Break
+            });
+            session.build_window(&info.monitors[0], true).await?;
+            session.close();
+            if let Some(second) = info.monitors.get(1) {
+                session.build_window(second, true).await?;
+            }
+            assert!(session.is_done());
+            assert!(session.windows.borrow().is_empty());
+            assert!(app.windows().is_empty());
+            Ok(())
+        })
     }
 }

@@ -29,11 +29,8 @@ impl Monitor {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct WindowInfo {
-    pub id: String,
     pub pid: i32,
     pub title: String,
-    #[serde(default)]
-    pub app_id: String,
     pub x: f64,
     pub y: f64,
     pub width: f64,

@@ -5,6 +5,7 @@ mod bridge;
 mod capture;
 mod commands;
 mod content;
+mod elements;
 mod pins;
 mod preferences;
 mod settings;

@@ -30,9 +30,33 @@ pub fn load(config: Option<&Path>) -> Result<gio::Settings> {
         None
     };
     let settings = gio::Settings::new_full(&schema, backend.as_ref(), None);
+    if config.is_some() {
+        let desktop = gio::Settings::new_full(&schema, None::<&gio::SettingsBackend>, None);
+        copy_hotkeys(&settings, &desktop)?;
+        settings.connect_changed(None, move |source, key| {
+            if HOTKEYS.contains(&key) {
+                if let Err(error) = desktop.set_strv(key, source.strv(key)) {
+                    eprintln!("Snapwell: 无法更新桌面快捷键：{error}");
+                }
+            }
+        });
+    }
     apply_theme(&settings);
     settings.connect_changed(Some("theme"), |s, _| apply_theme(s));
     Ok(settings)
+}
+
+const HOTKEYS: [&str; 4] = [
+    "snip-hotkey",
+    "paste-hotkey",
+    "toggle-hotkey",
+    "click-through-hotkey",
+];
+fn copy_hotkeys(source: &gio::Settings, target: &gio::Settings) -> Result<()> {
+    for key in HOTKEYS {
+        target.set_strv(key, source.strv(key))?;
+    }
+    Ok(())
 }
 
 fn apply_theme(settings: &gio::Settings) {
@@ -52,5 +76,31 @@ pub fn save_directory(settings: &gio::Settings) -> PathBuf {
             .join("Snapwell")
     } else {
         PathBuf::from(value.as_str())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn custom_profile_hotkeys_reach_the_desktop_backend_without_copying_unrelated_settings()
+    -> Result<()> {
+        let schema = gio::SettingsSchemaSource::from_directory(
+            env!("SNAPWELL_BUILT_SCHEMA_DIR"),
+            None::<&gio::SettingsSchemaSource>,
+            false,
+        )?
+        .lookup("org.snapwell.Snapwell", false)
+        .context("missing schema")?;
+        let source =
+            gio::Settings::new_full(&schema, Some(&gio::memory_settings_backend_new()), None);
+        let target =
+            gio::Settings::new_full(&schema, Some(&gio::memory_settings_backend_new()), None);
+        source.set_strv("snip-hotkey", ["<Control>F9"])?;
+        source.set_boolean("auto-save", true)?;
+        copy_hotkeys(&source, &target)?;
+        assert_eq!(target.strv("snip-hotkey").as_ref(), ["<Control>F9"]);
+        assert!(!target.boolean("auto-save"));
+        Ok(())
     }
 }

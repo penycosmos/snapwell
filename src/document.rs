@@ -27,7 +27,7 @@ pub enum Tool {
     Eraser,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Annotation {
     pub tool: Tool,
@@ -36,6 +36,7 @@ pub struct Annotation {
     pub width: f64,
     pub text: String,
     pub font_size: f64,
+    pub font: String,
     /// Clockwise rotation in degrees.
     pub rotation: f64,
     pub fill: bool,
@@ -51,6 +52,7 @@ impl Default for Annotation {
             width: 3.0,
             text: String::new(),
             font_size: 24.0,
+            font: "Sans".into(),
             rotation: 0.0,
             fill: false,
             strength: 10.0,
@@ -82,7 +84,8 @@ impl Annotation {
 pub struct Document {
     pub image: Arc<RgbaImage>,
     pub annotations: Vec<Annotation>,
-    redo: Vec<Annotation>,
+    undo: Vec<Vec<Annotation>>,
+    redo: Vec<Vec<Annotation>>,
 }
 
 impl Document {
@@ -90,6 +93,7 @@ impl Document {
         Self {
             image: Arc::new(image),
             annotations: Vec::new(),
+            undo: Vec::new(),
             redo: Vec::new(),
         }
     }
@@ -106,27 +110,47 @@ impl Document {
 
     pub fn push(&mut self, annotation: Annotation) {
         if annotation.is_valid() && annotation.tool != Tool::Select {
+            self.undo.push(self.annotations.clone());
             self.annotations.push(annotation);
             self.redo.clear();
         }
     }
 
     pub fn undo(&mut self) -> bool {
-        if let Some(annotation) = self.annotations.pop() {
-            self.redo.push(annotation);
-            true
+        let previous = if let Some(previous) = self.undo.pop() {
+            previous
+        } else if !self.annotations.is_empty() {
+            let mut previous = self.annotations.clone();
+            previous.pop();
+            previous
         } else {
-            false
-        }
+            return false;
+        };
+        self.redo
+            .push(std::mem::replace(&mut self.annotations, previous));
+        true
     }
 
     pub fn redo(&mut self) -> bool {
-        if let Some(annotation) = self.redo.pop() {
-            self.annotations.push(annotation);
-            true
-        } else {
-            false
+        let Some(next) = self.redo.pop() else {
+            return false;
+        };
+        self.undo
+            .push(std::mem::replace(&mut self.annotations, next));
+        true
+    }
+
+    pub fn replace_annotation(&mut self, index: usize, annotation: Annotation) -> Result<()> {
+        ensure!(
+            index < self.annotations.len() && annotation.is_valid(),
+            "待编辑标注已不存在或数据无效"
+        );
+        if self.annotations[index] != annotation {
+            self.undo.push(self.annotations.clone());
+            self.annotations[index] = annotation;
+            self.redo.clear();
         }
+        Ok(())
     }
 
     pub fn paint(&self, context: &cairo::Context) -> Result<()> {
@@ -173,9 +197,16 @@ impl Document {
     }
 
     pub fn render_surface(&self) -> Result<cairo::ImageSurface> {
+        self.render_surface_skipping(None)
+    }
+
+    pub fn render_surface_skipping(&self, skip: Option<usize>) -> Result<cairo::ImageSurface> {
         let surface = image_surface(&self.image)?;
         let context = cairo::Context::new(&surface)?;
-        for annotation in &self.annotations {
+        for (index, annotation) in self.annotations.iter().enumerate() {
+            if skip == Some(index) {
+                continue;
+            }
             ensure!(annotation.is_valid(), "标注数据无效");
             if matches!(annotation.tool, Tool::Mosaic | Tool::Blur) {
                 paint_effect(&context, &surface, annotation)?;
@@ -313,7 +344,7 @@ fn paint_annotation(context: &cairo::Context, annotation: &Annotation) -> Result
                 context.translate(first.x, first.y);
                 context.rotate(annotation.rotation.to_radians());
                 let layout = pangocairo::functions::create_layout(context);
-                let mut font = pango::FontDescription::from_string("Sans");
+                let mut font = pango::FontDescription::from_string(&annotation.font);
                 font.set_absolute_size(annotation.font_size * pango::SCALE as f64);
                 layout.set_font_description(Some(&font));
                 layout.set_text(&annotation.text);
@@ -739,6 +770,58 @@ mod tests {
         assert!(pixel[0] > 250);
         assert!((1..255).contains(&pixel[3]));
         assert!(rendered.get_pixel(7, 8).0[3] < 255);
+        Ok(())
+    }
+
+    #[test]
+    fn editing_an_earlier_shape_preserves_other_shapes_and_undo_redo() -> Result<()> {
+        let mut document = Document::new(RgbaImage::from_pixel(30, 30, Rgba([255; 4])));
+        let line = Annotation {
+            tool: Tool::Line,
+            points: vec![Point { x: 2.0, y: 2.0 }, Point { x: 20.0, y: 20.0 }],
+            ..Default::default()
+        };
+        document.push(line.clone());
+        document.push(Annotation {
+            tool: Tool::Text,
+            points: vec![Point { x: 2.0, y: 2.0 }],
+            text: "keep".into(),
+            ..Default::default()
+        });
+        let original = document.annotations.clone();
+        let mut edited = line;
+        edited.color = [0.0, 0.0, 1.0, 1.0];
+        document.replace_annotation(0, edited.clone())?;
+        assert_eq!(document.annotations[1], original[1]);
+        assert!(document.undo());
+        assert_eq!(document.annotations, original);
+        assert!(document.redo());
+        assert_eq!(document.annotations[0], edited);
+        assert_eq!(document.annotations.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn freehand_mosaic_keeps_pixels_outside_the_brush_path() -> Result<()> {
+        let original = RgbaImage::from_fn(24, 24, |x, y| {
+            let c = if (x + y) % 2 == 0 { 0 } else { 255 };
+            Rgba([c, c, c, 255])
+        });
+        let mut document = Document::new(original.clone());
+        document.push(Annotation {
+            tool: Tool::Mosaic,
+            points: vec![
+                Point { x: 3.0, y: 3.0 },
+                Point { x: 20.0, y: 3.0 },
+                Point { x: 20.0, y: 20.0 },
+            ],
+            width: 4.0,
+            strength: 6.0,
+            ..Default::default()
+        });
+        let rendered = document.render(None)?;
+        assert_eq!(rendered.get_pixel(5, 16), original.get_pixel(5, 16));
+        assert_ne!(rendered.get_pixel(12, 3), original.get_pixel(12, 3));
         Ok(())
     }
 }

@@ -1,6 +1,6 @@
 use crate::{
     bridge::{self, Bridge},
-    capture::CaptureSession,
+    capture::{CaptureSession, ReplayFrame},
     commands::{Command, SnipMode, SnipOptions},
     pins::PinManager,
     preferences, settings,
@@ -442,35 +442,74 @@ impl Controller {
             let pixel = rect
                 .to_pixels(info.origin, info.scale, info.width, info.height)
                 .context("截图区域为空")?;
-            let cropped = cropped_document(&doc, pixel);
-            let position = Point {
+            let mut cropped = cropped_document(&doc, pixel);
+            let mut position = Point {
                 x: rect.x,
                 y: rect.y,
             };
+            if options.shadow == Some(true) {
+                let (shadowed, pad) = with_shadow(&cropped, info.scale)?;
+                cropped = shadowed;
+                position.x -= pad as f64 / info.scale;
+                position.y -= pad as f64 / info.scale;
+            }
             if self
                 .output(&cropped, position, output, None, info.scale, None)
                 .await?
             {
-                self.record_success(&cropped, rect)?;
+                self.record_success(
+                    &ReplayFrame {
+                        document: doc,
+                        rect: Some(Rect {
+                            x: pixel.0 as f64,
+                            y: pixel.1 as f64,
+                            width: pixel.2 as f64,
+                            height: pixel.3 as f64,
+                        }),
+                        scale: info.scale,
+                        origin: info.origin,
+                    },
+                    &cropped,
+                    rect,
+                )?;
             }
             return Ok(());
         }
         let weak = Rc::downgrade(self);
-        let scale = info.scale;
+        let live = ReplayFrame {
+            document: doc.clone(),
+            rect: initial
+                .and_then(|r| r.to_pixels(info.origin, info.scale, info.width, info.height))
+                .map(|(x, y, w, h)| Rect {
+                    x: x as f64,
+                    y: y as f64,
+                    width: w as f64,
+                    height: h as f64,
+                }),
+            scale: info.scale,
+            origin: info.origin,
+        };
+        let shadow = options.shadow == Some(true);
         let session = CaptureSession::show(
             &self.app,
             bridge,
+            &self.settings,
             info,
             doc,
             options.clone(),
             initial,
             Box::new(move |session, doc, pos, output| {
                 if let Some(c) = weak.upgrade() {
-                    c.finish(session, doc, pos, output, scale, None);
+                    c.finish(session, doc, pos, output, None, shadow);
                 }
             }),
         )
         .await?;
+        if self.generation.get() != generation || session.is_done() {
+            session.close();
+            return Ok(());
+        }
+        self.replay_handler(&session, live);
         *self.capture.borrow_mut() = Some(session);
         Ok(())
     }
@@ -536,11 +575,12 @@ impl Controller {
         let session = CaptureSession::edit(
             &self.app,
             bridge,
+            &self.settings,
             doc,
             position,
             Box::new(move |session, doc, pos, output| {
                 if let Some(c) = weak.upgrade() {
-                    c.finish(session, doc, pos, output, 1.0, pin.clone());
+                    c.finish(session, doc, pos, output, pin.clone(), false);
                 }
             }),
         )
@@ -555,18 +595,36 @@ impl Controller {
         doc: Document,
         position: Point,
         output: String,
-        scale: f64,
         pin: Option<String>,
+        shadow: bool,
     ) {
         let c = self.clone();
         glib::spawn_future_local(async move {
+            let (doc, position) = if shadow {
+                match with_shadow(&doc, session.frame_scale()) {
+                    Ok((doc, pad)) => (
+                        doc,
+                        Point {
+                            x: position.x - pad as f64 / session.frame_scale(),
+                            y: position.y - pad as f64 / session.frame_scale(),
+                        },
+                    ),
+                    Err(error) => {
+                        session.resume();
+                        c.error(error);
+                        return;
+                    }
+                }
+            } else {
+                (doc, position)
+            };
             let result = c
                 .output(
                     &doc,
                     position,
                     &output,
                     Some(&session),
-                    scale,
+                    session.frame_scale(),
                     pin.as_deref(),
                 )
                 .await;
@@ -574,7 +632,13 @@ impl Controller {
                 Ok(true) => {
                     if pin.is_none() {
                         if let Some(rect) = session.rect() {
-                            if let Err(e) = c.record_success(&doc, rect) {
+                            let frame = ReplayFrame {
+                                document: session.full_document(),
+                                rect: session.pixel_rect(),
+                                scale: session.frame_scale(),
+                                origin: session.frame_origin(),
+                            };
+                            if let Err(e) = c.record_success(&frame, &doc, rect) {
                                 session.resume();
                                 c.error(e);
                                 return;
@@ -599,16 +663,68 @@ impl Controller {
         });
     }
 
-    fn record_success(&self, doc: &Document, rect: Rect) -> Result<()> {
+    fn record_success(
+        &self,
+        frame: &ReplayFrame,
+        cropped: &Document,
+        stage_rect: Rect,
+    ) -> Result<()> {
         let mut store = self.store.borrow_mut();
-        store.add_history(doc, self.settings.int("history-limit").max(0) as usize)?;
-        if let Some(record) = store.state.history.last_mut() {
-            record.rect = Some(rect);
+        let previous = store.state.clone();
+        let result = (|| -> Result<()> {
+            let limit = self.settings.int("history-limit").max(0) as usize;
+            store.add_history(&frame.document, limit)?;
+            if limit > 0 {
+                let preview =
+                    Document::new(image::imageops::thumbnail(&cropped.render(None)?, 224, 144));
+                let preview = store.add_asset(&preview)?;
+                if let Some(record) = store.state.history.last_mut() {
+                    record.rect = frame.rect;
+                    record.scale = frame.scale;
+                    record.origin = frame.origin;
+                    record.full_frame = true;
+                    record.preview = Some(preview);
+                    record.label =
+                        format!("{} × {}", cropped.image.width(), cropped.image.height());
+                }
+            }
+            store.save()
+        })();
+        if let Err(error) = result {
+            store.state = previous;
+            return Err(error);
         }
-        store.save()?;
-        self.settings
-            .set_string("last-region", &serde_json::to_string(&rect)?)?;
+        drop(store);
+        if let Err(error) = self
+            .settings
+            .set_string("last-region", &serde_json::to_string(&stage_rect)?)
+        {
+            self.notify("截图已完成", &format!("未能记住上次区域：{error}"));
+        }
         Ok(())
+    }
+
+    fn replay_handler(self: &Rc<Self>, session: &CaptureSession, live: ReplayFrame) {
+        let records = self.store.borrow().state.history.clone();
+        let index = Cell::new(records.len() as i32);
+        let weak = Rc::downgrade(self);
+        session.set_replay_handler(move |delta| {
+            let next = (index.get() + delta).clamp(0, records.len() as i32);
+            index.set(next);
+            if next == records.len() as i32 {
+                return Some(live.clone());
+            }
+            let c = weak.upgrade()?;
+            let record = records.get(next as usize)?;
+            let document = match c.store.borrow().document(&record.asset) {
+                Ok(doc) => doc,
+                Err(error) => {
+                    c.error(error);
+                    return None;
+                }
+            };
+            Some(history_frame(record, document))
+        });
     }
 
     async fn output(
@@ -798,10 +914,26 @@ impl Controller {
             .cloned()
             .context("历史记录已不存在")?;
         let doc = self.store.borrow().document(&record.asset)?;
-        let position = record
-            .rect
-            .map(|r| Point { x: r.x, y: r.y })
-            .unwrap_or(Point { x: 80.0, y: 80.0 });
+        let frame = history_frame(&record, doc);
+        let (doc, position) = if let Some(rect) = frame.rect {
+            let pixel = rect
+                .to_pixels(
+                    Point::default(),
+                    1.0,
+                    frame.document.image.width(),
+                    frame.document.image.height(),
+                )
+                .context("历史截图区域无效")?;
+            (
+                cropped_document(&frame.document, pixel),
+                Point {
+                    x: frame.origin.x + rect.x / frame.scale,
+                    y: frame.origin.y + rect.y / frame.scale,
+                },
+            )
+        } else {
+            (frame.document, frame.origin)
+        };
         self.edit(doc, position, None).await
     }
     pub fn notify(&self, title: &str, body: &str) {
@@ -830,6 +962,9 @@ impl Controller {
 }
 
 fn cropped_document(doc: &Document, (x, y, w, h): (u32, u32, u32, u32)) -> Document {
+    if x == 0 && y == 0 && w == doc.image.width() && h == doc.image.height() {
+        return doc.clone();
+    }
     let mut crop =
         Document::new(image::imageops::crop_imm(doc.image.as_ref(), x, y, w, h).to_image());
     crop.annotations = doc.annotations.clone();
@@ -842,10 +977,111 @@ fn cropped_document(doc: &Document, (x, y, w, h): (u32, u32, u32, u32)) -> Docum
     crop
 }
 
+fn history_frame(record: &snapwell::store::HistoryRecord, document: Document) -> ReplayFrame {
+    if record.full_frame {
+        return ReplayFrame {
+            document,
+            rect: record.rect,
+            scale: record.scale,
+            origin: record.origin,
+        };
+    }
+    let scale = record
+        .rect
+        .filter(|r| r.width > 0.0)
+        .map(|r| document.image.width() as f64 / r.width)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(1.0);
+    let origin = record
+        .rect
+        .map(|r| Point { x: r.x, y: r.y })
+        .unwrap_or(Point { x: 80.0, y: 80.0 });
+    let rect = Some(Rect {
+        x: 0.0,
+        y: 0.0,
+        width: document.image.width() as f64,
+        height: document.image.height() as f64,
+    });
+    ReplayFrame {
+        document,
+        rect,
+        scale,
+        origin,
+    }
+}
+
+fn with_shadow(document: &Document, scale: f64) -> Result<(Document, u32)> {
+    ensure!(scale.is_finite() && scale > 0.0, "阴影缩放比例无效");
+    let pad = (12.0 * scale).round().clamp(4.0, 256.0) as u32;
+    let width = document
+        .image
+        .width()
+        .checked_add(pad * 2)
+        .context("阴影图片宽度溢出")?;
+    let height = document
+        .image
+        .height()
+        .checked_add(pad * 2)
+        .context("阴影图片高度溢出")?;
+    ensure!(
+        u64::from(width) * u64::from(height) <= 128 * 1024 * 1024,
+        "阴影图片超过像素限制"
+    );
+    let rendered = document.render(None)?;
+    let mut mask = image::RgbaImage::new(width, height);
+    for (x, y, pixel) in rendered.enumerate_pixels() {
+        mask.put_pixel(
+            x + pad,
+            y + pad,
+            image::Rgba([0, 0, 0, (u32::from(pixel.0[3]) * 72 / 255) as u8]),
+        );
+    }
+    let mut background = image::imageops::blur(&mask, (pad as f32 / 3.0).max(1.0));
+    image::imageops::overlay(
+        &mut background,
+        document.image.as_ref(),
+        i64::from(pad),
+        i64::from(pad),
+    );
+    let mut output = Document::new(background);
+    output.annotations = document.annotations.clone();
+    for annotation in &mut output.annotations {
+        for point in &mut annotation.points {
+            point.x += pad as f64;
+            point.y += pad as f64;
+        }
+    }
+    Ok((output, pad))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use snapwell::document::{Annotation, Tool};
+    #[test]
+    fn shadow_adds_transparent_padding_and_preserves_editable_color() -> Result<()> {
+        let source = Document::new(image::RgbaImage::from_pixel(
+            20,
+            10,
+            image::Rgba([20, 80, 120, 255]),
+        ));
+        let (shadow, pad) = with_shadow(&source, 5.0 / 3.0)?;
+        assert_eq!(shadow.image.width(), 20 + pad * 2);
+        assert_eq!(
+            shadow.render(None)?.get_pixel(pad + 5, pad + 5).0,
+            [20, 80, 120, 255]
+        );
+        assert_eq!(shadow.image.get_pixel(0, 0).0[3], 0);
+        assert!(shadow.image.pixels().any(|p| p.0[3] > 0 && p.0[3] < 255));
+        assert_eq!((source.image.width(), source.image.height()), (20, 10));
+        Ok(())
+    }
+    #[test]
+    fn full_image_selection_keeps_source_identity_for_animated_pins() {
+        let source = Document::new(image::RgbaImage::new(20, 10));
+        let crop = cropped_document(&source, (0, 0, 20, 10));
+        assert!(std::sync::Arc::ptr_eq(&source.image, &crop.image));
+    }
     #[test]
     fn selection_rebases_editable_annotations_without_mutating_the_frozen_frame() -> Result<()> {
         let mut source = Document::new(image::RgbaImage::from_pixel(80, 60, image::Rgba([255; 4])));
