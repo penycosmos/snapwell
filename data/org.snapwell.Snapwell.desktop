@@ -1,0 +1,26 @@
+[Desktop Entry]
+Type=Application
+Name=Snapwell
+GenericName=Screenshot and image pinning
+GenericName[zh_CN]=截图与贴图
+Comment=Capture, annotate and pin images on GNOME Wayland
+Comment[zh_CN]=在 GNOME Wayland 中截图、标注和贴图
+Exec=@EXEC@ %F
+TryExec=@BINARY@
+Icon=org.snapwell.Snapwell
+Terminal=false
+DBusActivatable=true
+StartupNotify=true
+Categories=Graphics;
+MimeType=image/png;image/jpeg;image/gif;image/webp;image/bmp;image/tiff;image/x-tga;image/vnd.microsoft.icon;
+Actions=Snip;Paste;
+
+[Desktop Action Snip]
+Name=Take Screenshot
+Name[zh_CN]=截图
+Exec=@EXEC@ snip
+
+[Desktop Action Paste]
+Name=Pin Clipboard
+Name[zh_CN]=贴出剪贴板
+Exec=@EXEC@ paste

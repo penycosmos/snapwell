@@ -8,6 +8,16 @@ pub fn load(config: Option<&Path>) -> Result<gio::Settings> {
         .as_ref()
         .and_then(|s| s.lookup("org.snapwell.Snapwell", true))
         .or_else(|| {
+            let executable = std::env::current_exe().ok()?;
+            let directory = executable
+                .parent()?
+                .parent()?
+                .join("share/glib-2.0/schemas");
+            gio::SettingsSchemaSource::from_directory(directory, parent.as_ref(), false)
+                .ok()?
+                .lookup("org.snapwell.Snapwell", false)
+        })
+        .or_else(|| {
             gio::SettingsSchemaSource::from_directory(
                 env!("SNAPWELL_BUILT_SCHEMA_DIR"),
                 parent.as_ref(),

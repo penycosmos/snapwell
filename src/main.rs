@@ -30,11 +30,14 @@ fn main() -> glib::ExitCode {
     let service = raw.iter().any(|a| a == "--gapplication-service");
     let app = adw::Application::builder()
         .application_id("org.snapwell.Snapwell")
-        .flags(if service {
-            gio::ApplicationFlags::IS_SERVICE
-        } else {
-            gio::ApplicationFlags::FLAGS_NONE
-        })
+        .flags(
+            gio::ApplicationFlags::HANDLES_OPEN
+                | if service {
+                    gio::ApplicationFlags::IS_SERVICE
+                } else {
+                    gio::ApplicationFlags::FLAGS_NONE
+                },
+        )
         .build();
     if let Err(error) = app.register(None::<&gio::Cancellable>) {
         eprintln!("Snapwell: {error}");
@@ -63,6 +66,24 @@ fn main() -> glib::ExitCode {
     };
     let initial = std::cell::RefCell::new((!service).then_some(parsed.command));
     controller.restore_session();
+    let c = controller.clone();
+    app.connect_open(move |_, files, _| {
+        let paths = files
+            .iter()
+            .map(gio::File::path)
+            .collect::<Option<Vec<_>>>();
+        match paths {
+            Some(paths) => c.dispatch(commands::Command::Paste(
+                commands::PasteSource::Files(paths),
+                None,
+            )),
+            None => {
+                let notification = gio::Notification::new("无法打开远程文件");
+                notification.set_body(Some("请先将图片下载到本机。"));
+                c.app.send_notification(Some("open-error"), &notification);
+            }
+        }
+    });
     let c = controller.clone();
     app.connect_activate(move |_| {
         if let Some(command) = initial.borrow_mut().take() {
