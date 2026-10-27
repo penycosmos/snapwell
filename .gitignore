@@ -2,4 +2,5 @@
 /.cache/
 /dist/
 /rea/
+/TODO.md
 *.log
