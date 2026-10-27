@@ -1,0 +1,8 @@
+{
+  "uuid": "snapwell@snapwell.local",
+  "name": "Snapwell",
+  "description": "GNOME Wayland capture, clipboard and window integration for Snapwell",
+  "shell-version": ["50"],
+  "settings-schema": "org.snapwell.Snapwell",
+  "version": 1
+}

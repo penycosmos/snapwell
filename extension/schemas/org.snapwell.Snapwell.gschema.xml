@@ -1,0 +1,24 @@
+<schemalist>
+  <schema id="org.snapwell.Snapwell" path="/org/snapwell/Snapwell/">
+    <key name="snip-hotkey" type="as"><default>['F1']</default></key>
+    <key name="paste-hotkey" type="as"><default>['F3']</default></key>
+    <key name="toggle-hotkey" type="as"><default>['&lt;Shift&gt;F3']</default></key>
+    <key name="click-through-hotkey" type="as"><default>[]</default></key>
+    <key name="history-limit" type="i"><range min="0" max="10000"/><default>100</default></key>
+    <key name="recoverable-closed" type="i"><range min="0" max="10000"/><default>1</default></key>
+    <key name="auto-save" type="b"><default>false</default></key>
+    <key name="save-directory" type="s"><default>''</default></key>
+    <key name="file-pattern" type="s"><default>'Snapwell-%Y%m%d-%H%M%S'</default></key>
+    <key name="image-format" type="s"><choices><choice value="png"/><choice value="jpeg"/><choice value="webp"/><choice value="bmp"/></choices><default>'png'</default></key>
+    <key name="image-quality" type="i"><range min="1" max="100"/><default>95</default></key>
+    <key name="include-cursor" type="b"><default>false</default></key>
+    <key name="detect-windows" type="b"><default>true</default></key>
+    <key name="detect-elements" type="b"><default>false</default></key>
+    <key name="pin-all-workspaces" type="b"><default>true</default></key>
+    <key name="auto-backup" type="b"><default>true</default></key>
+    <key name="language" type="s"><default>'zh_CN'</default></key>
+    <key name="text-font" type="s"><default>'Sans 14'</default></key>
+    <key name="theme" type="s"><choices><choice value="system"/><choice value="light"/><choice value="dark"/></choices><default>'system'</default></key>
+    <key name="close-on-focus-loss" type="b"><default>true</default></key>
+  </schema>
+</schemalist>

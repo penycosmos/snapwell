@@ -1,0 +1,16 @@
+<node>
+  <interface name="org.snapwell.Shell">
+    <method name="Version"><arg type="u" direction="out" name="version"/></method>
+    <method name="Capture"><arg type="b" direction="in" name="include_cursor"/><arg type="s" direction="out" name="capture"/></method>
+    <method name="Release"><arg type="s" direction="in" name="id"/></method>
+    <method name="ConfigureWindow"><arg type="s" direction="in" name="token"/><arg type="s" direction="in" name="policy"/><arg type="b" direction="out" name="configured"/></method>
+    <method name="Pointer"><arg type="d" direction="out" name="x"/><arg type="d" direction="out" name="y"/></method>
+    <method name="WarpPointer"><arg type="d" direction="in" name="x"/><arg type="d" direction="in" name="y"/></method>
+    <method name="ClipboardTypes"><arg type="as" direction="out" name="mimetypes"/></method>
+    <method name="ReadClipboard"><arg type="s" direction="in" name="mimetype"/><arg type="s" direction="out" name="path"/></method>
+    <method name="WriteClipboard"><arg type="s" direction="in" name="mimetype"/><arg type="s" direction="in" name="path"/></method>
+    <method name="ToggleClickThrough"/>
+    <method name="ShowMenu"/>
+    <signal name="DesktopChanged"/>
+  </interface>
+</node>
