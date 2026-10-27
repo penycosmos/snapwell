@@ -86,6 +86,10 @@ pub fn show(app: &adw::Application, settings: &gio::Settings) {
     for (key, title) in [
         ("pin-all-workspaces", "在所有工作区显示贴图"),
         ("auto-backup", "自动备份并恢复贴图"),
+        (
+            "paste-file-paths",
+            "将非图片或重复粘贴的文件路径转为文字贴图",
+        ),
     ] {
         let row = adw::SwitchRow::builder().title(title).build();
         settings.bind(key, &row, "active").build();
@@ -318,8 +322,13 @@ fn autostart_entry(executable: &Path) -> Result<String> {
         quoted.push(character);
     }
     let quoted = quoted.replace('\\', "\\\\").replace('%', "%%");
+    let launcher = if executable.contains('%') {
+        "/usr/bin/env "
+    } else {
+        ""
+    };
     Ok(format!(
-        "[Desktop Entry]\nType=Application\nName=Snapwell\nExec=\"{quoted}\" --gapplication-service\nIcon=org.snapwell.Snapwell\nTerminal=false\nNoDisplay=true\nX-GNOME-Autostart-enabled=true\n"
+        "[Desktop Entry]\nType=Application\nName=Snapwell\nExec={launcher}\"{quoted}\" --gapplication-service\nIcon=org.snapwell.Snapwell\nTerminal=false\nNoDisplay=true\nX-GNOME-Autostart-enabled=true\n"
     ))
 }
 
@@ -335,10 +344,10 @@ fn set_autostart(enabled: bool) -> Result<()> {
             gio::FileCreateFlags::PRIVATE,
             gio::Cancellable::NONE,
         )?;
-    } else if let Err(error) = fs::remove_file(path) {
-        if error.kind() != std::io::ErrorKind::NotFound {
-            return Err(error.into());
-        }
+    } else if let Err(error) = fs::remove_file(path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(error.into());
     }
     Ok(())
 }
@@ -405,22 +414,21 @@ pub fn history(app: &adw::Application, store: Rc<RefCell<Store>>) {
         if let Ok(path) = saved_store
             .borrow()
             .asset_path(record.preview.as_deref().unwrap_or(&record.asset))
+            && let Ok(pixbuf) = gtk::gdk_pixbuf::Pixbuf::from_file_at_scale(path, 112, 72, true)
         {
-            if let Ok(pixbuf) = gtk::gdk_pixbuf::Pixbuf::from_file_at_scale(path, 112, 72, true) {
-                let format = if pixbuf.has_alpha() {
-                    gtk::gdk::MemoryFormat::R8g8b8a8
-                } else {
-                    gtk::gdk::MemoryFormat::R8g8b8
-                };
-                let texture = gtk::gdk::MemoryTexture::new(
-                    pixbuf.width(),
-                    pixbuf.height(),
-                    format,
-                    &pixbuf.read_pixel_bytes(),
-                    pixbuf.rowstride() as usize,
-                );
-                preview.set_paintable(Some(&texture));
-            }
+            let format = if pixbuf.has_alpha() {
+                gtk::gdk::MemoryFormat::R8g8b8a8
+            } else {
+                gtk::gdk::MemoryFormat::R8g8b8
+            };
+            let texture = gtk::gdk::MemoryTexture::new(
+                pixbuf.width(),
+                pixbuf.height(),
+                format,
+                &pixbuf.read_pixel_bytes(),
+                pixbuf.rowstride() as usize,
+            );
+            preview.set_paintable(Some(&texture));
         }
         row.add_prefix(&preview);
         row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
@@ -890,7 +898,7 @@ async fn edit_group(
     }
 }
 
-fn save_change(
+pub(crate) fn save_change(
     store: &Rc<RefCell<Store>>,
     change: impl FnOnce(&mut Store) -> Result<()>,
 ) -> Result<()> {
@@ -956,16 +964,16 @@ fn archive_name(name: &str) -> String {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
     #[test]
     fn autostart_quotes_desktop_exec_without_interpreting_shell_characters() {
         let entry = autostart_entry(Path::new("/tmp/Snapwell $user%/bin/snapwell")).unwrap();
-        assert!(
-            entry
-                .contains("Exec=\"/tmp/Snapwell \\\\$user%%/bin/snapwell\" --gapplication-service")
-        );
+        assert!(entry.contains(
+            "Exec=/usr/bin/env \"/tmp/Snapwell \\\\$user%%/bin/snapwell\" --gapplication-service"
+        ));
         assert!(autostart_entry(Path::new("/tmp/bad\npath")).is_err());
     }
 

@@ -48,7 +48,9 @@ def atomic_write(path, data, mode=0o644):
 
 def desktop_exec(path):
     escaped = "".join("\\" + character if character in '\\`"$' else character for character in str(path))
-    return '"' + escaped.replace("\\", "\\\\").replace("%", "%%") + '"'
+    command = '"' + escaped.replace("\\", "\\\\").replace("%", "%%") + '"'
+    # GLib checks the executable before expanding %% field codes.
+    return "/usr/bin/env " + command if "%" in str(path) else command
 
 
 def managed_path(value):
@@ -92,6 +94,7 @@ def install(prefix, root):
     extension_files = extension_sources()
     sources = [
         (source_root / "LICENSE", Path("share/doc/snapwell/LICENSE")),
+        (source_root / "LICENSE", extension_prefix / "LICENSE"),
         (source_root / "data" / f"{application_id}.svg", Path("share/icons/hicolor/scalable/apps") / f"{application_id}.svg"),
         (source_root / "data" / f"{application_id}-symbolic.svg", Path("share/icons/hicolor/symbolic/apps") / f"{application_id}-symbolic.svg"),
         (source_root / "extension/schemas" / f"{application_id}.gschema.xml", schema_relative),
@@ -153,6 +156,7 @@ def pack():
     output.parent.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="snapwell-extension-") as temporary:
         staging = Path(temporary)
+        shutil.copyfile(source_root / "LICENSE", staging / "LICENSE")
         for source in sources:
             target = staging / source.relative_to(source_root / "extension")
             target.parent.mkdir(parents=True, exist_ok=True)

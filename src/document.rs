@@ -37,6 +37,7 @@ pub struct Annotation {
     pub text: String,
     pub font_size: f64,
     pub font: String,
+    pub text_scale: [f64; 2],
     /// Clockwise rotation in degrees.
     pub rotation: f64,
     pub fill: bool,
@@ -53,6 +54,7 @@ impl Default for Annotation {
             text: String::new(),
             font_size: 24.0,
             font: "Sans".into(),
+            text_scale: [1.0, 1.0],
             rotation: 0.0,
             fill: false,
             strength: 10.0,
@@ -75,6 +77,10 @@ impl Annotation {
             && self.width > 0.0
             && self.font_size.is_finite()
             && self.font_size > 0.0
+            && self
+                .text_scale
+                .iter()
+                .all(|value| value.is_finite() && *value > 0.0)
             && self.rotation.is_finite()
             && self.strength.is_finite()
     }
@@ -341,13 +347,18 @@ fn paint_annotation(context: &cairo::Context, annotation: &Annotation) -> Result
         match annotation.tool {
             Tool::Select | Tool::Mosaic | Tool::Blur => {}
             Tool::Text => {
-                context.translate(first.x, first.y);
-                context.rotate(annotation.rotation.to_radians());
+                // Shape in document pixels so Cairo scaling cannot change Pango's glyph advances.
+                context.save()?;
+                context.identity_matrix();
                 let layout = pangocairo::functions::create_layout(context);
                 let mut font = pango::FontDescription::from_string(&annotation.font);
                 font.set_absolute_size(annotation.font_size * pango::SCALE as f64);
                 layout.set_font_description(Some(&font));
                 layout.set_text(&annotation.text);
+                context.restore()?;
+                context.translate(first.x, first.y);
+                context.rotate(annotation.rotation.to_radians());
+                context.scale(annotation.text_scale[0], annotation.text_scale[1]);
                 pangocairo::functions::show_layout(context, &layout);
             }
             Tool::Rectangle => {
@@ -476,11 +487,10 @@ fn paint_effect(
     for pixel in region.pixels_mut() {
         let alpha = u32::from(pixel.0[3]);
         for channel in &mut pixel.0[..3] {
-            *channel = if alpha == 0 {
-                0
-            } else {
-                ((u32::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8
-            };
+            *channel = (u32::from(*channel) * 255 + alpha / 2)
+                .checked_div(alpha)
+                .unwrap_or(0)
+                .min(255) as u8;
         }
     }
     let filtered = image_surface(&region)?;
@@ -580,11 +590,7 @@ pub fn load_animation(path: &Path) -> Result<Option<Animation>> {
             .ok_or_else(|| anyhow!("动画过大"))?;
         ensure!(bytes <= 512 * 1024 * 1024, "动画解码后超过 512 MiB");
         let (numerator, denominator) = frame.delay().numer_denom_ms();
-        let delay = if denominator == 0 {
-            100
-        } else {
-            (numerator / denominator).max(10)
-        };
+        let delay = numerator.checked_div(denominator).unwrap_or(100).max(10);
         result.push((frame.into_buffer(), delay));
     }
     if result.len() <= 1 {
@@ -614,6 +620,48 @@ pub(crate) fn new_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apng_decodes_both_frames_with_their_delay_and_rgba_pixels() -> Result<()> {
+        // Self-authored fixture, generated with Python's struct and zlib only:
+        // PNG RGBA8 IHDR(32,24), acTL(2,0), fcTL(sequence=0), red IDAT,
+        // fcTL(sequence=1), blue fdAT(sequence=2), IEND. Each fcTL uses
+        // struct.pack('>IIIIIHHBB', sequence,32,24,0,0,1,10,0,0): 100 ms,
+        // no disposal and source blending. Each zlib level-9 payload is
+        // (b'\0' + bytes(color)*32)*24. All chunks have big-endian length
+        // and zlib.crc32(type+payload), following the standard PNG signature.
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/two-frame.png");
+        let animation = load_animation(&path)?.context("fixture must decode as APNG")?;
+        assert_eq!(animation.frames.len(), 2);
+        for ((image, delay), color) in animation
+            .frames
+            .iter()
+            .zip([[220, 10, 20, 255], [10, 20, 220, 255]])
+        {
+            assert_eq!(image.dimensions(), (32, 24));
+            assert_eq!(*delay, 100);
+            assert!(image.pixels().all(|pixel| pixel.0 == color));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn older_text_annotations_keep_their_original_size() -> Result<()> {
+        let annotation = Annotation {
+            tool: Tool::Text,
+            points: vec![Point { x: 12.0, y: 18.0 }],
+            text: "Snapwell".into(),
+            ..Default::default()
+        };
+        let mut old = serde_json::to_value(&annotation)?;
+        old.as_object_mut()
+            .context("serialized annotation must be an object")?
+            .remove("text_scale");
+        let restored: Annotation = serde_json::from_value(old)?;
+        assert_eq!(restored, annotation);
+        assert!(restored.is_valid());
+        Ok(())
+    }
 
     #[test]
     fn premultiplied_roundtrip_preserves_alpha_and_visible_color() -> Result<()> {

@@ -18,6 +18,7 @@
     <key name="auto-backup" type="b"><default>true</default></key>
     <key name="language" type="s"><default>'zh_CN'</default></key>
     <key name="text-font" type="s"><default>'Sans 14'</default></key>
+    <key name="paste-file-paths" type="b"><default>true</default></key>
     <key name="theme" type="s"><choices><choice value="system"/><choice value="light"/><choice value="dark"/></choices><default>'system'</default></key>
     <key name="close-on-focus-loss" type="b"><default>true</default></key>
     <key name="last-region" type="s"><default>''</default></key>

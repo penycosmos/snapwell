@@ -10,6 +10,33 @@ use std::{
 };
 use webkit6::prelude::*;
 
+pub fn print_image(image: &RgbaImage, parent: Option<&impl IsA<gtk::Window>>) -> Result<bool> {
+    let surface = snapwell::document::image_surface(image)?;
+    let operation = gtk::PrintOperation::new();
+    operation.set_job_name("Snapwell");
+    operation.set_n_pages(1);
+    let drawing_error = Rc::new(RefCell::new(None));
+    let error = drawing_error.clone();
+    operation.connect_draw_page(move |operation, context, _| {
+        let cairo = context.cairo_context();
+        let scale = (context.width() / surface.width() as f64)
+            .min(context.height() / surface.height() as f64);
+        cairo.scale(scale, scale);
+        if let Err(failure) = cairo
+            .set_source_surface(&surface, 0.0, 0.0)
+            .and_then(|_| cairo.paint())
+        {
+            *error.borrow_mut() = Some(failure);
+            operation.cancel();
+        }
+    });
+    let result = operation.run(gtk::PrintOperationAction::PrintDialog, parent)?;
+    if let Some(error) = drawing_error.borrow_mut().take() {
+        return Err(error.into());
+    }
+    Ok(result == gtk::PrintOperationResult::Apply)
+}
+
 pub fn parse_color(text: &str) -> Option<[u8; 4]> {
     let text = text.trim();
     if let Some(hex) = text.strip_prefix('#') {

@@ -47,11 +47,11 @@ fn main() -> glib::ExitCode {
         if let Ok(json) = serde_json::to_string(&raw) {
             app.activate_action("command", Some(&json.to_variant()));
         }
-        if let Some(connection) = app.dbus_connection() {
-            if let Err(error) = connection.flush_sync(None::<&gio::Cancellable>) {
-                eprintln!("Snapwell: {error}");
-                return glib::ExitCode::FAILURE;
-            }
+        if let Some(connection) = app.dbus_connection()
+            && let Err(error) = connection.flush_sync(None::<&gio::Cancellable>)
+        {
+            eprintln!("Snapwell: {error}");
+            return glib::ExitCode::FAILURE;
         }
         return glib::ExitCode::SUCCESS;
     }

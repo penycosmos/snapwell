@@ -61,6 +61,11 @@ export default class SnapwellExtension extends Extension {
                 Gio.BusNameWatcherFlags.NONE, null, () => this._releaseAll());
             this._signals.push([Main.overview, Main.overview.connect('showing', () => this._desktopChanged())]);
             this._signals.push([Main.layoutManager, Main.layoutManager.connect('monitors-changed', () => this._desktopChanged())]);
+            const selection = global.display.get_selection();
+            this._signals.push([selection, selection.connect('owner-changed', (_selection, type) => {
+                if (type === Meta.SelectionType.SELECTION_CLIPBOARD)
+                    this._dbus?.emit_signal('ClipboardChanged', new GLib.Variant('()', []));
+            })]);
             this._signals.push([Main.sessionMode, Main.sessionMode.connect('updated', () => {
                 if (Main.sessionMode.isLocked)
                     this._desktopChanged();

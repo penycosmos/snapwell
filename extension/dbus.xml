@@ -12,5 +12,6 @@
     <method name="ToggleClickThrough"/>
     <method name="ShowMenu"/>
     <signal name="DesktopChanged"/>
+    <signal name="ClipboardChanged"/>
   </interface>
 </node>

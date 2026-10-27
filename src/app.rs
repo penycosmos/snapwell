@@ -15,6 +15,7 @@ use snapwell::{
 };
 use std::{
     cell::{Cell, RefCell},
+    collections::HashMap,
     path::PathBuf,
     rc::Rc,
     time::Duration,
@@ -163,7 +164,7 @@ impl Controller {
         manager.set_editor(move |doc, pos, id| {
             if let Some(c) = weak.upgrade() {
                 glib::spawn_future_local(async move {
-                    if let Err(e) = c.edit(doc, pos, Some(id)).await {
+                    if let Err(e) = c.edit(doc, pos, 1.0, Some(id)).await {
                         c.error(e);
                     }
                 });
@@ -178,10 +179,9 @@ impl Controller {
                     .and_then(|v| v.get::<String>().ok())
                     .as_deref()
                     == Some("DesktopChanged")
+                    && let Some(c) = weak.upgrade()
                 {
-                    if let Some(c) = weak.upgrade() {
-                        c.cancel_capture();
-                    }
+                    c.cancel_capture();
                 }
                 None
             });
@@ -310,16 +310,28 @@ impl Controller {
         );
     }
     fn refresh_groups(self: &Rc<Self>) {
-        if let Some((_, manager)) = self.native.borrow().as_ref() {
-            if let Err(e) = manager.refresh_groups() {
-                self.error(e);
-            }
+        if let Some((_, manager)) = self.native.borrow().as_ref()
+            && let Err(e) = manager.refresh_groups()
+        {
+            self.error(e);
         }
     }
 
     fn confirm_empty_group(self: &Rc<Self>) {
+        let (group, name) = {
+            let store = self.store.borrow();
+            let group = store.state.active_group.clone();
+            let name = store
+                .state
+                .groups
+                .iter()
+                .find(|g| g.id == group)
+                .map(|g| g.name.clone())
+                .unwrap_or_else(|| group.clone());
+            (group, name)
+        };
         let dialog = adw::AlertDialog::builder()
-            .heading("清空当前分组？")
+            .heading(format!("清空分组“{name}”？"))
             .body("这会销毁分组中的所有贴图，无法通过贴图快捷键恢复。")
             .build();
         dialog.add_response("cancel", "取消");
@@ -327,18 +339,14 @@ impl Controller {
         dialog.set_response_appearance("empty", adw::ResponseAppearance::Destructive);
         let weak = Rc::downgrade(self);
         dialog.connect_response(None, move |_, response| {
-            if response == "empty" {
-                if let Some(c) = weak.upgrade() {
-                    let mut store = c.store.borrow_mut();
-                    let group = store.state.active_group.clone();
-                    store.state.pins.retain(|p| p.group != group);
-                    let result = store.save();
-                    drop(store);
-                    if let Err(e) = result {
-                        c.error(e);
-                    } else {
-                        c.refresh_groups();
-                    }
+            if response == "empty"
+                && let Some(c) = weak.upgrade()
+            {
+                let result = empty_group(&c.store, &group);
+                if let Err(e) = result {
+                    c.error(e);
+                } else {
+                    c.refresh_groups();
                 }
             }
         });
@@ -545,19 +553,19 @@ impl Controller {
         dialog.set_response_appearance("snip", adw::ResponseAppearance::Suggested);
         let weak = Rc::downgrade(self);
         dialog.connect_response(None, move |_, response| {
-            if response == "snip" {
-                if let Some(c) = weak.upgrade() {
-                    c.dispatch(Command::Snip(SnipOptions {
-                        area: Some(Rect {
-                            x: fields[0].value(),
-                            y: fields[1].value(),
-                            width: fields[2].value(),
-                            height: fields[3].value(),
-                        }),
-                        delay: fields[4].value(),
-                        ..Default::default()
-                    }));
-                }
+            if response == "snip"
+                && let Some(c) = weak.upgrade()
+            {
+                c.dispatch(Command::Snip(SnipOptions {
+                    area: Some(Rect {
+                        x: fields[0].value(),
+                        y: fields[1].value(),
+                        width: fields[2].value(),
+                        height: fields[3].value(),
+                    }),
+                    delay: fields[4].value(),
+                    ..Default::default()
+                }));
             }
         });
         dialog.present(self.app.active_window().as_ref());
@@ -567,9 +575,11 @@ impl Controller {
         self: &Rc<Self>,
         doc: Document,
         position: Point,
+        scale: f64,
         pin: Option<String>,
     ) -> Result<()> {
         self.cancel_capture();
+        let generation = self.generation.get();
         let (bridge, _) = self.native().await?;
         let weak = Rc::downgrade(self);
         let session = CaptureSession::edit(
@@ -578,6 +588,7 @@ impl Controller {
             &self.settings,
             doc,
             position,
+            scale,
             Box::new(move |session, doc, pos, output| {
                 if let Some(c) = weak.upgrade() {
                     c.finish(session, doc, pos, output, pin.clone(), false);
@@ -585,6 +596,10 @@ impl Controller {
             }),
         )
         .await?;
+        if self.generation.get() != generation || session.is_done() {
+            session.close();
+            return Ok(());
+        }
         *self.capture.borrow_mut() = Some(session);
         Ok(())
     }
@@ -600,13 +615,14 @@ impl Controller {
     ) {
         let c = self.clone();
         glib::spawn_future_local(async move {
+            let frame = session.output_frame();
             let (doc, position) = if shadow {
-                match with_shadow(&doc, session.frame_scale()) {
+                match with_shadow(&doc, frame.scale) {
                     Ok((doc, pad)) => (
                         doc,
                         Point {
-                            x: position.x - pad as f64 / session.frame_scale(),
-                            y: position.y - pad as f64 / session.frame_scale(),
+                            x: position.x - pad as f64 / frame.scale,
+                            y: position.y - pad as f64 / frame.scale,
                         },
                     ),
                     Err(error) => {
@@ -624,26 +640,19 @@ impl Controller {
                     position,
                     &output,
                     Some(&session),
-                    session.frame_scale(),
+                    frame.scale,
                     pin.as_deref(),
                 )
                 .await;
             match result {
                 Ok(true) => {
-                    if pin.is_none() {
-                        if let Some(rect) = session.rect() {
-                            let frame = ReplayFrame {
-                                document: session.full_document(),
-                                rect: session.pixel_rect(),
-                                scale: session.frame_scale(),
-                                origin: session.frame_origin(),
-                            };
-                            if let Err(e) = c.record_success(&frame, &doc, rect) {
-                                session.resume();
-                                c.error(e);
-                                return;
-                            }
-                        }
+                    if pin.is_none()
+                        && let Some(rect) = session.output_rect()
+                        && let Err(e) = c.record_success(&frame, &doc, rect)
+                    {
+                        session.resume();
+                        c.error(e);
+                        return;
                     }
                     session.close();
                     if c.capture
@@ -704,26 +713,44 @@ impl Controller {
         Ok(())
     }
 
-    fn replay_handler(self: &Rc<Self>, session: &CaptureSession, live: ReplayFrame) {
+    fn replay_handler(self: &Rc<Self>, session: &Rc<CaptureSession>, live: ReplayFrame) {
         let records = self.store.borrow().state.history.clone();
         let index = Cell::new(records.len() as i32);
+        let frames = RefCell::new(HashMap::from([(index.get(), live)]));
         let weak = Rc::downgrade(self);
+        let view = Rc::downgrade(session);
         session.set_replay_handler(move |delta| {
             let next = (index.get() + delta).clamp(0, records.len() as i32);
-            index.set(next);
-            if next == records.len() as i32 {
-                return Some(live.clone());
+            if next == index.get() {
+                return None;
             }
-            let c = weak.upgrade()?;
-            let record = records.get(next as usize)?;
-            let document = match c.store.borrow().document(&record.asset) {
-                Ok(doc) => doc,
-                Err(error) => {
-                    c.error(error);
-                    return None;
-                }
+            let frame = if let Some(frame) = frames.borrow().get(&next) {
+                frame.clone()
+            } else {
+                let c = weak.upgrade()?;
+                let record = records.get(next as usize)?;
+                let document = match c.store.borrow().document(&record.asset) {
+                    Ok(doc) => doc,
+                    Err(error) => {
+                        c.error(error);
+                        return None;
+                    }
+                };
+                history_frame(record, document)
             };
-            Some(history_frame(record, document))
+            if let Some(session) = view.upgrade() {
+                frames.borrow_mut().insert(
+                    index.get(),
+                    ReplayFrame {
+                        document: session.full_document(),
+                        rect: session.pixel_rect(),
+                        scale: session.frame_scale(),
+                        origin: session.frame_origin(),
+                    },
+                );
+            }
+            index.set(next);
+            Some(frame)
         });
     }
 
@@ -830,10 +857,10 @@ impl Controller {
                 doc.save(&PathBuf::from(path), None, quality)?;
             }
         }
-        if let Some(id) = pin {
-            if output != "pin" {
-                self.native().await?.1.update_document(id, doc.clone())?;
-            }
+        if let Some(id) = pin
+            && output != "pin"
+        {
+            self.native().await?.1.update_document(id, doc.clone())?;
         }
         if self.settings.boolean("auto-save") && output != "quick-save" {
             let path = self.quick_path()?;
@@ -874,33 +901,7 @@ impl Controller {
     }
 
     async fn print(&self, doc: &Document, parent: Option<gtk::Window>) -> Result<bool> {
-        let path = bridge::runtime_file("pdf")?;
-        let rendered = doc.render(None)?;
-        let surface = cairo::PdfSurface::new(
-            rendered.width() as f64 * 0.75,
-            rendered.height() as f64 * 0.75,
-            &path,
-        )?;
-        let cr = cairo::Context::new(&surface)?;
-        cr.scale(0.75, 0.75);
-        doc.paint(&cr)?;
-        cr.show_page()?;
-        surface.finish();
-        let dialog = gtk::PrintDialog::builder().title("打印截图").build();
-        let result = dialog
-            .print_file_future(parent.as_ref(), None, &gio::File::for_path(&path))
-            .await;
-        let _ = std::fs::remove_file(path);
-        match result {
-            Ok(()) => Ok(true),
-            Err(e)
-                if e.matches(gtk::DialogError::Dismissed)
-                    || e.matches(gio::IOErrorEnum::Cancelled) =>
-            {
-                Ok(false)
-            }
-            Err(e) => Err(e.into()),
-        }
+        crate::content::print_image(&doc.render(None)?, parent.as_ref())
     }
 
     async fn open_history(self: &Rc<Self>, id: &str) -> Result<()> {
@@ -915,6 +916,7 @@ impl Controller {
             .context("历史记录已不存在")?;
         let doc = self.store.borrow().document(&record.asset)?;
         let frame = history_frame(&record, doc);
+        let scale = frame.scale;
         let (doc, position) = if let Some(rect) = frame.rect {
             let pixel = rect
                 .to_pixels(
@@ -934,7 +936,7 @@ impl Controller {
         } else {
             (frame.document, frame.origin)
         };
-        self.edit(doc, position, None).await
+        self.edit(doc, position, scale, None).await
     }
     pub fn notify(&self, title: &str, body: &str) {
         let notification = gio::Notification::new(title);
@@ -959,6 +961,13 @@ impl Controller {
             eprintln!("Snapwell: {e:#}");
         }
     }
+}
+
+fn empty_group(store: &Rc<RefCell<Store>>, group: &str) -> Result<()> {
+    preferences::save_change(store, |store| {
+        store.state.pins.retain(|pin| pin.group != group);
+        Ok(())
+    })
 }
 
 fn cropped_document(doc: &Document, (x, y, w, h): (u32, u32, u32, u32)) -> Document {
@@ -1058,6 +1067,62 @@ fn with_shadow(document: &Document, scale: f64) -> Result<(Document, u32)> {
 mod tests {
     use super::*;
     use snapwell::document::{Annotation, Tool};
+    #[test]
+    fn empty_group_keeps_the_confirmed_target_and_rolls_back_failed_saves() -> Result<()> {
+        let root =
+            std::env::temp_dir().join(format!("snapwell-empty-{}", glib::uuid_string_random()));
+        let store = Rc::new(RefCell::new(Store::open(root.clone())?));
+        let asset = store
+            .borrow_mut()
+            .add_asset(&Document::new(image::RgbaImage::new(2, 2)))?;
+        let group = store.borrow_mut().create_group("other")?;
+        for id in ["default", &group] {
+            store
+                .borrow_mut()
+                .state
+                .pins
+                .push(snapwell::store::PinRecord {
+                    group: id.into(),
+                    asset: asset.clone(),
+                    ..Default::default()
+                });
+        }
+        store.borrow_mut().state.active_group = group.clone();
+        empty_group(&store, "default")?;
+        assert_eq!(store.borrow().state.pins.len(), 1);
+        assert_eq!(store.borrow().state.pins[0].group, group);
+        std::fs::remove_file(root.join("state.json"))?;
+        std::fs::create_dir(root.join("state.json"))?;
+        assert!(empty_group(&store, &group).is_err());
+        assert_eq!(store.borrow().state.pins.len(), 1);
+        assert_eq!(store.borrow().state.active_group, group);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn history_output_maps_pixel_crop_to_original_stage_geometry() {
+        let frame = ReplayFrame {
+            document: Document::new(image::RgbaImage::new(400, 200)),
+            rect: Some(Rect {
+                x: 20.0,
+                y: 10.0,
+                width: 200.0,
+                height: 100.0,
+            }),
+            scale: 2.0,
+            origin: Point { x: -300.0, y: 80.0 },
+        };
+        assert_eq!(
+            frame.stage_rect(),
+            Some(Rect {
+                x: -290.0,
+                y: 85.0,
+                width: 100.0,
+                height: 50.0
+            })
+        );
+    }
     #[test]
     fn shadow_adds_transparent_padding_and_preserves_editable_color() -> Result<()> {
         let source = Document::new(image::RgbaImage::from_pixel(

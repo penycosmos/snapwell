@@ -33,12 +33,15 @@ pub struct PinManager {
     editor: RefCell<Option<Editor>>,
     save_timer: RefCell<Option<glib::SourceId>>,
     closing: Cell<bool>,
+    clipboard_epoch: Cell<u64>,
+    last_file_clipboard: RefCell<Option<(u64, Vec<u8>)>>,
 }
 
 struct PinWindow {
     window: gtk::ApplicationWindow,
     area: gtk::DrawingArea,
     document: RefCell<Document>,
+    edit_image: RefCell<Option<std::sync::Arc<RgbaImage>>>,
     surface: RefCell<cairo::ImageSurface>,
     record: RefCell<PinRecord>,
     animation: RefCell<Option<Animation>>,
@@ -98,7 +101,28 @@ impl PinManager {
             editor: RefCell::new(None),
             save_timer: RefCell::new(None),
             closing: Cell::new(false),
+            clipboard_epoch: Cell::new(0),
+            last_file_clipboard: RefCell::new(None),
         });
+        let weak = Rc::downgrade(&manager);
+        manager
+            .bridge
+            .proxy
+            .connect_local("g-signal", false, move |values| {
+                if values
+                    .get(2)
+                    .and_then(|value| value.get::<String>().ok())
+                    .as_deref()
+                    == Some("ClipboardChanged")
+                    && let Some(manager) = weak.upgrade()
+                {
+                    manager
+                        .clipboard_epoch
+                        .set(manager.clipboard_epoch.get().wrapping_add(1));
+                    manager.last_file_clipboard.borrow_mut().take();
+                }
+                None
+            });
         let weak = Rc::downgrade(&manager);
         settings.connect_changed(Some("pin-all-workspaces"), move |_, _| {
             if let Some(manager) = weak.upgrade() {
@@ -247,6 +271,37 @@ impl PinManager {
             }
             PasteSource::Clipboard => {
                 let types = self.bridge.clipboard_types().await?;
+                if types.iter().any(|t| t == "text/uri-list") {
+                    let epoch = self.clipboard_epoch.get();
+                    let bytes = self.bridge.read_clipboard("text/uri-list").await?;
+                    let text = std::str::from_utf8(&bytes).context("剪贴板文件列表不是 UTF-8")?;
+                    let files = parse_file_list(text);
+                    if !files.is_empty() {
+                        let repeated = self
+                            .last_file_clipboard
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|last| last.0 == epoch && last.1 == bytes);
+                        if repeated {
+                            ensure!(
+                                self.settings.boolean("paste-file-paths"),
+                                "已关闭文件路径转为文字贴图"
+                            );
+                            let paths = files
+                                .iter()
+                                .map(|path| path.to_string_lossy())
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            let document = content::from_text(&paths, &font).await?;
+                            self.add(document, pointer, None, None, pos.is_none())
+                                .await?;
+                        } else {
+                            self.paste_files(files, pointer, pos.is_some()).await?;
+                            *self.last_file_clipboard.borrow_mut() = Some((epoch, bytes));
+                        }
+                        return Ok(());
+                    }
+                }
                 for mime in [
                     "image/gif",
                     "image/apng",
@@ -277,14 +332,6 @@ impl PinManager {
                         let _ = std::fs::remove_file(path);
                         result?;
                         return Ok(());
-                    }
-                }
-                if types.iter().any(|t| t == "text/uri-list") {
-                    let bytes = self.bridge.read_clipboard("text/uri-list").await?;
-                    let text = String::from_utf8(bytes).context("剪贴板文件列表不是 UTF-8")?;
-                    let files = parse_file_list(&text);
-                    if !files.is_empty() {
-                        return self.paste_files(files, pointer, pos.is_some()).await;
                     }
                 }
                 if types.iter().any(|t| t == "text/html") {
@@ -321,10 +368,16 @@ impl PinManager {
             let result = async {
                 let (document, original) = match Document::open(path) {
                     Ok(document) => (document, Some(path.as_path())),
-                    Err(_) => (
-                        content::from_text(&path.to_string_lossy(), &font).await?,
-                        None,
-                    ),
+                    Err(_) => {
+                        ensure!(
+                            self.settings.boolean("paste-file-paths"),
+                            "已关闭文件路径转为文字贴图"
+                        );
+                        (
+                            content::from_text(&path.to_string_lossy(), &font).await?,
+                            None,
+                        )
+                    }
                 };
                 let at = Point {
                     x: pos.x + 24.0 * index as f64,
@@ -352,6 +405,9 @@ impl PinManager {
         autoscale: bool,
         focus: bool,
     ) -> Result<()> {
+        let Some(record) = self.visible_record(&record.id) else {
+            return Ok(());
+        };
         let document = {
             let store = self.store.borrow();
             let mut document = store.document(&record.asset)?;
@@ -370,10 +426,18 @@ impl PinManager {
         focus: bool,
         center: Option<Point>,
     ) -> Result<()> {
+        let Some(current) = self.visible_record(&record.id) else {
+            return Ok(());
+        };
+        record = current;
         let existing = self.windows.borrow().get(&record.id).cloned();
         if let Some(pin) = existing {
+            *pin.record.borrow_mut() = record;
             pin.window.set_visible(true);
-            self.configure_pin(&pin, focus).await?;
+            let result = self.configure_pin(&pin, focus).await;
+            if self.sync_window(&pin) == Some(true) {
+                result?;
+            }
             return Ok(());
         }
         record.rotation = record.rotation.rem_euclid(360.0);
@@ -400,6 +464,7 @@ impl PinManager {
             window,
             area,
             document: RefCell::new(document),
+            edit_image: RefCell::new(None),
             surface: RefCell::new(surface),
             record: RefCell::new(record.clone()),
             animation: RefCell::new(animation),
@@ -425,10 +490,18 @@ impl PinManager {
             .insert(record.id.clone(), pin.clone());
         pin.window.set_visible(true);
         if let Err(error) = self.configure_pin(&pin, false).await {
+            if self.sync_window(&pin) != Some(true) {
+                self.windows.borrow_mut().remove(&record.id);
+                pin.window.destroy();
+                return Ok(());
+            }
             self.windows.borrow_mut().remove(&record.id);
             pin.window.destroy();
             return Err(error);
         }
+        let Some(visible) = self.sync_window(&pin) else {
+            return Ok(());
+        };
         let scale = pin
             .window
             .surface()
@@ -446,17 +519,74 @@ impl PinManager {
                 record.y = center.y - height as f64 / 2.0;
             });
         }
-        if let Err(error) = self.configure_pin(&pin, focus).await {
+        if visible && let Err(error) = self.configure_pin(&pin, focus).await {
+            if self.sync_window(&pin) != Some(true) {
+                self.windows.borrow_mut().remove(&record.id);
+                pin.window.destroy();
+                return Ok(());
+            }
             self.windows.borrow_mut().remove(&record.id);
             pin.window.destroy();
             return Err(error);
         }
+        let Some(visible) = self.sync_window(&pin) else {
+            return Ok(());
+        };
         pin.ready.set(true);
         pin.window.set_opacity(pin.record.borrow().opacity);
-        pin.area.grab_focus();
+        if visible {
+            pin.area.grab_focus();
+        }
         self.start_animation(&pin);
         self.schedule_save();
         Ok(())
+    }
+
+    fn visible_record(&self, id: &str) -> Option<PinRecord> {
+        if self.closing.get() {
+            return None;
+        }
+        let store = self.store.borrow();
+        store
+            .state
+            .pins
+            .iter()
+            .find(|record| {
+                record.id == id
+                    && record.group == store.state.active_group
+                    && record.status == PinStatus::Visible
+            })
+            .cloned()
+    }
+
+    fn sync_window(&self, pin: &Rc<PinWindow>) -> Option<bool> {
+        let id = pin.record.borrow().id.clone();
+        let state = {
+            let store = self.store.borrow();
+            store
+                .state
+                .pins
+                .iter()
+                .find(|record| {
+                    !self.closing.get() && record.id == id && record.status != PinStatus::Closed
+                })
+                .map(|record| {
+                    (
+                        record.clone(),
+                        !self.closing.get()
+                            && record.group == store.state.active_group
+                            && record.status == PinStatus::Visible,
+                    )
+                })
+        };
+        let Some((record, visible)) = state else {
+            self.windows.borrow_mut().remove(&id);
+            pin.window.destroy();
+            return None;
+        };
+        *pin.record.borrow_mut() = record;
+        pin.window.set_visible(visible);
+        Some(visible)
     }
 
     async fn configure_pin(&self, pin: &Rc<PinWindow>, focus: bool) -> Result<()> {
@@ -474,10 +604,10 @@ impl PinManager {
     fn connect_window(self: &Rc<Self>, pin: &Rc<PinWindow>) {
         let view = Rc::downgrade(pin);
         pin.window.connect_is_active_notify(move |window| {
-            if window.is_active() {
-                if let Some(pin) = view.upgrade() {
-                    pin.last_focused.set(Instant::now());
-                }
+            if window.is_active()
+                && let Some(pin) = view.upgrade()
+            {
+                pin.last_focused.set(Instant::now());
             }
         });
         let weak = Rc::downgrade(self);
@@ -498,10 +628,10 @@ impl PinManager {
         let weak = Rc::downgrade(self);
         let id = pin.record.borrow().id.clone();
         pin.window.connect_close_request(move |_| {
-            if let Some(manager) = weak.upgrade() {
-                if !manager.closing.get() {
-                    manager.close_one(&id);
-                }
+            if let Some(manager) = weak.upgrade()
+                && !manager.closing.get()
+            {
+                manager.close_one(&id);
             }
             glib::Propagation::Stop
         });
@@ -753,11 +883,11 @@ impl PinManager {
         });
         let view = Rc::downgrade(pin);
         keys.connect_key_released(move |_, key, _, _| {
-            if matches!(key, gdk::Key::Alt_L | gdk::Key::Alt_R) {
-                if let Some(pin) = view.upgrade() {
-                    pin.magnifier.set(false);
-                    pin.area.queue_draw();
-                }
+            if matches!(key, gdk::Key::Alt_L | gdk::Key::Alt_R)
+                && let Some(pin) = view.upgrade()
+            {
+                pin.magnifier.set(false);
+                pin.area.queue_draw();
             }
         });
         pin.area.add_controller(keys);
@@ -944,6 +1074,7 @@ impl PinManager {
 
     fn edit(&self, pin: &PinWindow) {
         if let Some(editor) = self.editor.borrow().as_ref() {
+            *pin.edit_image.borrow_mut() = Some(pin.document.borrow().image.clone());
             let record = pin.record.borrow();
             editor(
                 pin.document.borrow().clone(),
@@ -963,24 +1094,34 @@ impl PinManager {
             .get(id)
             .cloned()
             .context("待编辑的贴图已经关闭")?;
-        let same_pixels = std::sync::Arc::ptr_eq(&pin.document.borrow().image, &document.image);
+        let edit_image = pin.edit_image.borrow().clone();
+        let same_pixels = std::sync::Arc::ptr_eq(&pin.document.borrow().image, &document.image)
+            || edit_image.is_some_and(|source| std::sync::Arc::ptr_eq(&source, &document.image));
         let asset = if same_pixels {
             pin.record.borrow().asset.clone()
         } else {
             self.store.borrow_mut().add_asset(&document)?
         };
         let surface = document.render_surface()?;
+        let mut record = pin.record.borrow().clone();
+        record.asset = asset;
+        record.annotations = document.annotations.clone();
+        crate::preferences::save_change(&self.store, |store| {
+            *store
+                .state
+                .pins
+                .iter_mut()
+                .find(|stored| stored.id == id)
+                .context("待编辑的贴图记录已经删除")? = record.clone();
+            Ok(())
+        })?;
         if !same_pixels {
             *pin.animation.borrow_mut() = None;
         }
-        self.change(&pin, |record| {
-            record.asset = asset;
-            record.annotations = document.annotations.clone();
-        });
+        *pin.record.borrow_mut() = record;
         *pin.document.borrow_mut() = document;
         *pin.surface.borrow_mut() = surface;
         self.resize(&pin);
-        self.store.borrow().save()?;
         Ok(())
     }
 
@@ -994,7 +1135,13 @@ impl PinManager {
         );
         let asset_path = self.store.borrow().asset_path(&pin.record.borrow().asset)?;
         let mut providers = vec![png];
-        if pin.animation.borrow().is_some() {
+        let record = pin.record.borrow();
+        if pin.animation.borrow().is_some()
+            && pin.document.borrow().annotations.is_empty()
+            && record.rotation.rem_euclid(360.0) == 0.0
+            && !record.flip_x
+            && !record.flip_y
+        {
             let mime = if asset_path
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("gif"))
@@ -1104,23 +1251,7 @@ impl PinManager {
     }
 
     fn print(&self, pin: &PinWindow) -> Result<()> {
-        let image = pin.export_image()?;
-        let surface = snapwell::document::image_surface(&image)?;
-        let operation = gtk::PrintOperation::new();
-        operation.set_n_pages(1);
-        operation.connect_draw_page(move |_, context, _| {
-            let cairo = context.cairo_context();
-            let scale = (context.width() / surface.width() as f64)
-                .min(context.height() / surface.height() as f64);
-            cairo.scale(scale, scale);
-            if let Err(error) = cairo
-                .set_source_surface(&surface, 0.0, 0.0)
-                .and_then(|_| cairo.paint())
-            {
-                eprintln!("Snapwell: 打印绘制失败：{error}");
-            }
-        });
-        operation.run(gtk::PrintOperationAction::PrintDialog, Some(&pin.window))?;
+        content::print_image(&pin.export_image()?, Some(&pin.window))?;
         Ok(())
     }
 
@@ -1621,6 +1752,8 @@ fn set_input_region(pin: &PinWindow, through: bool) {
         } else {
             surface.set_input_region(None);
         }
+        // Wayland applies the new input region with the next surface commit.
+        pin.area.queue_draw();
     }
 }
 fn rotated_size(width: f64, height: f64, angle: f64) -> (f64, f64) {
@@ -1672,11 +1805,10 @@ fn surface_pixel(surface: &cairo::ImageSurface, point: Point) -> Option<[u8; 4]>
             ]);
             let a = word >> 24;
             let channel = |shift: u32| {
-                if a == 0 {
-                    0
-                } else {
-                    ((((word >> shift) & 255) * 255 + a / 2) / a).min(255) as u8
-                }
+                (((word >> shift) & 255) * 255 + a / 2)
+                    .checked_div(a)
+                    .unwrap_or(0)
+                    .min(255) as u8
             };
             output = Some([channel(16), channel(8), channel(0), a as u8]);
         })
@@ -1692,6 +1824,7 @@ fn parse_file_list(text: &str) -> Vec<PathBuf> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     #[test]
@@ -1771,6 +1904,234 @@ mod tests {
                 assert!(manager.windows.borrow().contains_key(&id));
                 manager.destroy_one(&id);
                 assert!(store.borrow().state.pins.is_empty());
+                let asset = store
+                    .borrow_mut()
+                    .add_asset(&Document::new(RgbaImage::from_pixel(
+                        32,
+                        24,
+                        image::Rgba([30, 200, 70, 255]),
+                    )))?;
+                let other = store.borrow_mut().create_group("during restore")?;
+                store.borrow_mut().state.active_group = "default".into();
+                let first = PinRecord {
+                    asset: asset.clone(),
+                    x: 80.0,
+                    y: 90.0,
+                    ..Default::default()
+                };
+                let second = PinRecord {
+                    asset,
+                    ..Default::default()
+                };
+                store.borrow_mut().state.pins = vec![first.clone(), second];
+                let changed_store = store.clone();
+                let changed_manager = manager.clone();
+                let expected = Rc::new(RefCell::new(None));
+                let changed_expected = expected.clone();
+                glib::timeout_add_local_full(Duration::ZERO, glib::Priority::HIGH, move || {
+                    {
+                        let mut store = changed_store.borrow_mut();
+                        store.state.active_group = other.clone();
+                        store.state.pins.truncate(1);
+                        store.state.pins[0].status = PinStatus::Hidden;
+                        *changed_expected.borrow_mut() =
+                            Some(serde_json::to_value(&store.state).unwrap());
+                    }
+                    changed_manager.refresh_groups().unwrap();
+                    glib::ControlFlow::Break
+                });
+                manager.restore().await?;
+                assert!(
+                    manager
+                        .windows
+                        .borrow()
+                        .values()
+                        .all(|pin| !pin.window.is_visible())
+                );
+                assert_eq!(
+                    Some(serde_json::to_value(&store.borrow().state)?),
+                    *expected.borrow()
+                );
+                store.borrow_mut().state.active_group = "default".into();
+                manager.show_all();
+                let mut shown = None;
+                for _ in 0..200 {
+                    shown = manager
+                        .windows
+                        .borrow()
+                        .get(&first.id)
+                        .filter(|pin| pin.ready.get())
+                        .cloned();
+                    if shown.is_some() {
+                        break;
+                    }
+                    glib::timeout_future(Duration::from_millis(10)).await;
+                }
+                let shown = shown.context("hidden restore did not rebuild a ready window")?;
+                assert!(shown.window.is_visible());
+                assert_eq!(shown.window.opacity(), 1.0);
+                let mut color = [0; 4];
+                for _ in 0..15 {
+                    glib::timeout_future(Duration::from_millis(100)).await;
+                    let captured = manager.bridge.capture(false).await?;
+                    let screenshot = image::open(&captured.path)?.to_rgba8();
+                    let pixel_x = ((96.0 - captured.origin.x) * captured.scale).round() as u32;
+                    let pixel_y = ((102.0 - captured.origin.y) * captured.scale).round() as u32;
+                    color = screenshot.get_pixel(pixel_x, pixel_y).0;
+                    manager.bridge.release(&captured.id).await;
+                    if color == [30, 200, 70, 255] {
+                        break;
+                    }
+                }
+                assert_eq!(
+                    color,
+                    [30, 200, 70, 255],
+                    "rebuilt hidden pin must render opaque image pixels"
+                );
+                store.borrow_mut().state.pins.clear();
+                manager.refresh_groups()?;
+
+                let apng = path.join("animated.png");
+                std::fs::write(&apng, include_bytes!("../tests/fixtures/two-frame.png"))?;
+                manager
+                    .paste(
+                        PasteSource::Files(vec![apng]),
+                        Some(Point { x: 160.0, y: 160.0 }),
+                    )
+                    .await?;
+                let apng_id = store.borrow().state.pins[0].id.clone();
+                let apng_pin = manager
+                    .windows
+                    .borrow()
+                    .get(&apng_id)
+                    .cloned()
+                    .context("APNG pin missing")?;
+                assert_eq!(
+                    apng_pin.animation.borrow().as_ref().map(|a| a.frames.len()),
+                    Some(2)
+                );
+                for _ in 0..50 {
+                    if apng_pin.frame.get() == 1 {
+                        break;
+                    }
+                    glib::timeout_future(Duration::from_millis(10)).await;
+                }
+                apng_pin.paused.set(true);
+                assert_eq!(
+                    apng_pin.frame.get(),
+                    1,
+                    "APNG timer must advance to the blue frame"
+                );
+                assert_eq!(
+                    surface_pixel(&apng_pin.surface.borrow(), Point { x: 16.0, y: 12.0 }),
+                    Some([10, 20, 220, 255])
+                );
+                manager.destroy_one(&apng_id);
+
+                let gif = path.join("animated.gif");
+                {
+                    let mut encoder =
+                        image::codecs::gif::GifEncoder::new(std::fs::File::create(&gif)?);
+                    encoder.set_repeat(image::codecs::gif::Repeat::Infinite)?;
+                    encoder.encode_frames([[220, 10, 20, 255], [10, 20, 220, 255]].map(
+                        |color| {
+                            image::Frame::from_parts(
+                                RgbaImage::from_pixel(64, 40, image::Rgba(color)),
+                                0,
+                                0,
+                                image::Delay::from_numer_denom_ms(100, 1),
+                            )
+                        },
+                    ))?;
+                }
+                manager
+                    .paste(
+                        PasteSource::Files(vec![gif]),
+                        Some(Point { x: 90.0, y: 100.0 }),
+                    )
+                    .await?;
+                let record = store.borrow().state.pins[0].clone();
+                let animated = manager
+                    .windows
+                    .borrow()
+                    .get(&record.id)
+                    .cloned()
+                    .context("animated pin missing")?;
+                let edit = Rc::new(RefCell::new(None));
+                let saved_edit = edit.clone();
+                manager.set_editor(move |document, _, _| *saved_edit.borrow_mut() = Some(document));
+                manager.edit(&animated);
+                manager.step_frame_internal(&animated, 1);
+                let mut edited = edit
+                    .borrow_mut()
+                    .take()
+                    .context("editor did not receive the source frame")?;
+                edited.push(snapwell::document::Annotation {
+                    tool: snapwell::document::Tool::Rectangle,
+                    points: vec![Point { x: 4.0, y: 4.0 }, Point { x: 28.0, y: 24.0 }],
+                    ..Default::default()
+                });
+                std::fs::rename(
+                    path.join("state.json"),
+                    path.join("state-before-failure.json"),
+                )?;
+                std::fs::create_dir(path.join("state.json"))?;
+                assert!(manager.update_document(&record.id, edited.clone()).is_err());
+                assert!(animated.document.borrow().annotations.is_empty());
+                assert_eq!(animated.record.borrow().asset, record.asset);
+                std::fs::remove_dir(path.join("state.json"))?;
+                std::fs::rename(
+                    path.join("state-before-failure.json"),
+                    path.join("state.json"),
+                )?;
+                manager.step_frame_internal(&animated, 1);
+                manager.update_document(&record.id, edited)?;
+                assert_eq!(animated.record.borrow().asset, record.asset);
+                assert_eq!(
+                    animated.animation.borrow().as_ref().map(|a| a.frames.len()),
+                    Some(2)
+                );
+                manager.copy(&animated).await?;
+                assert!(
+                    !manager
+                        .bridge
+                        .clipboard_types()
+                        .await?
+                        .iter()
+                        .any(|mime| mime == "image/gif")
+                );
+                manager.close_one(&record.id);
+                manager.paste(PasteSource::Clipboard, None).await?;
+                assert!(
+                    manager.windows.borrow()[&record.id]
+                        .animation
+                        .borrow()
+                        .is_some()
+                );
+                manager.close_all();
+                let restored = PinManager::new(
+                    &app,
+                    manager.bridge.clone(),
+                    &settings,
+                    Rc::new(RefCell::new(Store::open(path.clone())?)),
+                );
+                restored.restore().await?;
+                let restored_pin = restored
+                    .windows
+                    .borrow()
+                    .get(&record.id)
+                    .cloned()
+                    .context("restored animation missing")?;
+                assert_eq!(
+                    restored_pin
+                        .animation
+                        .borrow()
+                        .as_ref()
+                        .map(|a| a.frames.len()),
+                    Some(2)
+                );
+                assert_eq!(restored_pin.document.borrow().annotations.len(), 1);
+                restored.close_all();
                 Ok::<(), anyhow::Error>(())
             }
             .await;

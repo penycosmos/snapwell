@@ -115,11 +115,10 @@ impl Bridge {
         method: &str,
         parameters: Option<&glib::Variant>,
     ) -> Result<glib::Variant> {
-        Ok(self
-            .proxy
+        self.proxy
             .call_future(method, parameters, gio::DBusCallFlags::NONE, 30_000)
             .await
-            .with_context(|| format!("桌面操作 {method} 失败"))?)
+            .with_context(|| format!("桌面操作 {method} 失败"))
     }
 
     pub async fn capture(&self, cursor: bool) -> Result<CaptureInfo> {
@@ -175,6 +174,7 @@ impl Bridge {
         let path = PathBuf::from(path);
         validate_runtime_file(&path)?;
         let bytes = fs::read(&path).context("读取剪贴板传输文件失败");
+        self.release(&path.to_string_lossy()).await;
         let _ = fs::remove_file(path);
         bytes
     }

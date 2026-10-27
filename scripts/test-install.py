@@ -65,6 +65,7 @@ class InstallationTests(unittest.TestCase):
         self.run_installer("pack")
         with zipfile.ZipFile(self.source / "dist/snapwell@snapwell.local.shell-extension.zip") as archive:
             self.assertIn("metadata.json", archive.namelist())
+            self.assertIn("LICENSE", archive.namelist())
             self.assertIn("schemas/gschemas.compiled", archive.namelist())
             self.assertIsNone(archive.testzip())
 

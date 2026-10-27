@@ -26,6 +26,17 @@ pub struct ReplayFrame {
     pub origin: Point,
 }
 
+impl ReplayFrame {
+    pub fn stage_rect(&self) -> Option<Rect> {
+        self.rect.map(|rect| Rect {
+            x: self.origin.x + rect.x / self.scale,
+            y: self.origin.y + rect.y / self.scale,
+            width: rect.width / self.scale,
+            height: rect.height / self.scale,
+        })
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Drag {
     Select(Point),
@@ -83,6 +94,7 @@ pub struct CaptureSession {
     hex: Cell<bool>,
     options: SnipOptions,
     edit_position: Option<Point>,
+    edit_scale: Cell<f64>,
     on_complete: Completion,
     done: Cell<bool>,
     pub suspended: Cell<bool>,
@@ -90,6 +102,7 @@ pub struct CaptureSession {
 }
 
 impl CaptureSession {
+    #[allow(clippy::too_many_arguments)]
     pub async fn show(
         app: &adw::Application,
         bridge: Bridge,
@@ -138,8 +151,10 @@ impl CaptureSession {
         settings: &gio::Settings,
         document: Document,
         position: Point,
+        scale: f64,
         on_complete: Completion,
     ) -> Result<Rc<Self>> {
+        anyhow::ensure!(scale.is_finite() && scale > 0.0, "编辑图像比例无效");
         let w = document.image.width();
         let h = document.image.height();
         let monitor = Monitor {
@@ -171,6 +186,7 @@ impl CaptureSession {
             Some(position),
             on_complete,
         )?;
+        session.edit_scale.set(scale);
         if let Err(error) = session.build_window(&monitor, false).await {
             session.close();
             return Err(error);
@@ -179,6 +195,7 @@ impl CaptureSession {
         Ok(session)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new(
         app: &adw::Application,
         bridge: Bridge,
@@ -242,6 +259,7 @@ impl CaptureSession {
             hex: Cell::new(true),
             options,
             edit_position,
+            edit_scale: Cell::new(1.0),
             on_complete,
             done: Cell::new(false),
             suspended: Cell::new(false),
@@ -253,13 +271,23 @@ impl CaptureSession {
         if self.done.get() {
             return Ok(());
         }
+        let width = if fullscreen {
+            monitor.width
+        } else {
+            monitor.width.clamp(640.0, 1200.0)
+        };
+        let height = if fullscreen {
+            monitor.height
+        } else {
+            monitor.height.clamp(400.0, 800.0)
+        };
         let token = format!("Snapwell:{}", glib::uuid_string_random());
         let window = gtk::Window::builder()
             .application(&self.app)
             .title(&token)
             .decorated(!fullscreen)
-            .default_width(monitor.width.min(1200.0) as i32)
-            .default_height(monitor.height.min(800.0) as i32)
+            .default_width(width as i32)
+            .default_height(height as i32)
             .build();
         let area = gtk::DrawingArea::builder()
             .hexpand(true)
@@ -270,12 +298,11 @@ impl CaptureSession {
         let weak = Rc::downgrade(self);
         let m = monitor.clone();
         area.set_draw_func(move |_, cr, _, _| {
-            if let Some(s) = weak.upgrade() {
-                if let Err(e) = s.draw(cr, &m) {
-                    if !s.error_reported.replace(true) {
-                        eprintln!("Snapwell: {e:#}");
-                    }
-                }
+            if let Some(s) = weak.upgrade()
+                && let Err(e) = s.draw(cr, &m)
+                && !s.error_reported.replace(true)
+            {
+                eprintln!("Snapwell: {e:#}");
             }
         });
         let overlay = gtk::Overlay::new();
@@ -296,6 +323,7 @@ impl CaptureSession {
             let scroll = gtk::ScrolledWindow::builder()
                 .hexpand(true)
                 .vexpand(true)
+                .min_content_height(120)
                 .child(&overlay)
                 .build();
             let layout = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -308,12 +336,11 @@ impl CaptureSession {
         toolbar_keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         let weak = Rc::downgrade(self);
         toolbar_keys.connect_key_pressed(move |_, key, _, mods| {
-            if key == gdk::Key::space {
-                if let Some(session) = weak.upgrade() {
-                    if !session.suspended.get() {
-                        return session.key(key, mods);
-                    }
-                }
+            if key == gdk::Key::space
+                && let Some(session) = weak.upgrade()
+                && !session.suspended.get()
+            {
+                return session.key(key, mods);
             }
             glib::Propagation::Proceed
         });
@@ -326,20 +353,20 @@ impl CaptureSession {
         });
         let weak = Rc::downgrade(self);
         keys.connect_key_released(move |_, key, _, _| {
-            if key == gdk::Key::Alt_L || key == gdk::Key::Alt_R {
-                if let Some(s) = weak.upgrade() {
-                    s.magnifier.set(s.selection.get().is_none());
-                    s.redraw();
-                }
+            if (key == gdk::Key::Alt_L || key == gdk::Key::Alt_R)
+                && let Some(s) = weak.upgrade()
+            {
+                s.magnifier.set(s.selection.get().is_none());
+                s.redraw();
             }
         });
         window.add_controller(keys);
         let weak = Rc::downgrade(self);
         window.connect_is_active_notify(move |window| {
-            if !window.is_active() {
-                if let Some(session) = weak.upgrade() {
-                    session.schedule_focus_check();
-                }
+            if !window.is_active()
+                && let Some(session) = weak.upgrade()
+            {
+                session.schedule_focus_check();
             }
         });
         let weak = Rc::downgrade(self);
@@ -380,7 +407,7 @@ impl CaptureSession {
             y: monitor.y,
         });
         let focus = self.edit_position.is_some() || monitor.rect().contains(self.info.cursor);
-        let configured=self.bridge.configure(&token,serde_json::json!({"x":position.x,"y":position.y,"width":monitor.width.min(if fullscreen{f64::MAX}else{1200.0}),"height":monitor.height.min(if fullscreen{f64::MAX}else{800.0}),"above":true,"focus":focus,"sticky":false,"kind":if fullscreen{"capture"}else{"editor"}})).await;
+        let configured=self.bridge.configure(&token,serde_json::json!({"x":position.x,"y":position.y,"width":width,"height":height,"above":true,"focus":focus,"sticky":false,"kind":if fullscreen{"capture"}else{"editor"}})).await;
         if self.done.get() {
             window.destroy();
             return Ok(());
@@ -443,16 +470,16 @@ impl CaptureSession {
             let result = gtk::ColorDialog::new()
                 .choose_rgba_future(session.parent().as_ref(), Some(&initial))
                 .await;
-            if !session.done.get() {
-                if let Ok(color) = result {
-                    session.color.set([
-                        color.red() as f64,
-                        color.green() as f64,
-                        color.blue() as f64,
-                        color.alpha() as f64,
-                    ]);
-                    session.update_pending_style();
-                }
+            if !session.done.get()
+                && let Ok(color) = result
+            {
+                session.color.set([
+                    color.red() as f64,
+                    color.green() as f64,
+                    color.blue() as f64,
+                    color.alpha() as f64,
+                ]);
+                session.update_pending_style();
             }
             session.resume();
         });
@@ -469,23 +496,23 @@ impl CaptureSession {
             let result = gtk::FontDialog::new()
                 .choose_font_future(session.parent().as_ref(), Some(&initial))
                 .await;
-            if !session.done.get() {
-                if let Ok(font) = result {
-                    *session.font.borrow_mut() = font.to_string();
-                    let size = font.size() as f64 / pango::SCALE as f64
-                        * if font.is_size_absolute() {
-                            1.0
-                        } else {
-                            96.0 / 72.0
-                        };
-                    session.font_size.set(size.clamp(6.0, 256.0));
-                    for (kind, spin) in session.spins.borrow().iter() {
-                        if *kind == 1 {
-                            spin.set_value(session.font_size.get());
-                        }
+            if !session.done.get()
+                && let Ok(font) = result
+            {
+                *session.font.borrow_mut() = font.to_string();
+                let size = font.size() as f64 / pango::SCALE as f64
+                    * if font.is_size_absolute() {
+                        1.0
+                    } else {
+                        96.0 / 72.0
+                    };
+                session.font_size.set(size.clamp(6.0, 256.0));
+                for (kind, spin) in session.spins.borrow().iter() {
+                    if *kind == 1 {
+                        spin.set_value(session.font_size.get());
                     }
-                    session.update_pending_style();
                 }
+                session.update_pending_style();
             }
             session.resume();
         });
@@ -676,6 +703,28 @@ impl CaptureSession {
     pub fn frame_origin(&self) -> Point {
         self.frame_origin.get()
     }
+    pub fn output_scale(&self) -> f64 {
+        if self.edit_position.is_some() {
+            self.edit_scale.get()
+        } else {
+            self.frame_scale.get()
+        }
+    }
+    pub fn output_frame(&self) -> ReplayFrame {
+        ReplayFrame {
+            document: self.full_document(),
+            rect: self.pixel_rect(),
+            scale: self.output_scale(),
+            origin: self.edit_position.unwrap_or(self.frame_origin.get()),
+        }
+    }
+    pub fn output_rect(&self) -> Option<Rect> {
+        if self.edit_position.is_some() {
+            self.output_frame().stage_rect()
+        } else {
+            self.rect()
+        }
+    }
 
     fn replay_frame(self: &Rc<Self>, direction: i32) {
         self.commit_pending();
@@ -748,7 +797,7 @@ impl CaptureSession {
         let tools = gtk::FlowBox::builder()
             .selection_mode(gtk::SelectionMode::None)
             .max_children_per_line(12)
-            .min_children_per_line(4)
+            .min_children_per_line(2)
             .row_spacing(3)
             .column_spacing(3)
             .build();
@@ -776,17 +825,23 @@ impl CaptureSession {
             }
             let weak = Rc::downgrade(self);
             button.connect_toggled(move |button| {
-                if button.is_active() {
-                    if let Some(s) = weak.upgrade() {
-                        s.set_tool(tool);
-                    }
+                if button.is_active()
+                    && let Some(s) = weak.upgrade()
+                {
+                    s.set_tool(tool);
                 }
             });
             tools.insert(&button, -1);
             self.tool_buttons.borrow_mut().push((tool, button));
         }
         bar.append(&tools);
-        let properties = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+        let properties = gtk::FlowBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .min_children_per_line(1)
+            .max_children_per_line(8)
+            .row_spacing(3)
+            .column_spacing(5)
+            .build();
         let color = gtk::Button::with_label("颜色…");
         color.set_tooltip_text(Some("画笔颜色"));
         let weak = Rc::downgrade(self);
@@ -795,7 +850,7 @@ impl CaptureSession {
                 s.choose_color();
             }
         });
-        properties.append(&color);
+        properties.insert(&color, -1);
         let font = gtk::Button::with_label("字体…");
         let weak = Rc::downgrade(self);
         font.connect_clicked(move |_| {
@@ -803,14 +858,15 @@ impl CaptureSession {
                 s.choose_font();
             }
         });
-        properties.append(&font);
+        properties.insert(&font, -1);
         for (label, default, min, max, kind) in [
             ("粗细", 3.0, 1.0, 100.0, 0),
             ("字号", 24.0, 6.0, 256.0, 1),
             ("角度", 0.0, -180.0, 180.0, 2),
             ("强度", 10.0, 1.0, 100.0, 3),
         ] {
-            properties.append(&gtk::Label::new(Some(label)));
+            let group = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+            group.append(&gtk::Label::new(Some(label)));
             let spin = gtk::SpinButton::with_range(min, max, 1.0);
             spin.set_value(default);
             spin.set_tooltip_text(Some(label));
@@ -826,7 +882,8 @@ impl CaptureSession {
                     s.update_pending_style();
                 }
             });
-            properties.append(&spin);
+            group.append(&spin);
+            properties.insert(&group, -1);
             self.spins.borrow_mut().push((kind, spin));
         }
         let fill = gtk::CheckButton::with_label("填充 / 区域橡皮");
@@ -837,7 +894,7 @@ impl CaptureSession {
                 s.update_pending_style();
             }
         });
-        properties.append(&fill);
+        properties.insert(&fill, -1);
         self.fill_buttons.borrow_mut().push(fill);
         let brush = gtk::CheckButton::with_label("自由涂抹模糊 / 马赛克");
         let weak = Rc::downgrade(self);
@@ -846,9 +903,15 @@ impl CaptureSession {
                 s.brush.set(button.is_active());
             }
         });
-        properties.append(&brush);
+        properties.insert(&brush, -1);
         bar.append(&properties);
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+        let row = gtk::FlowBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .min_children_per_line(1)
+            .max_children_per_line(8)
+            .row_spacing(3)
+            .column_spacing(5)
+            .build();
         for (label, redo) in [("撤销", false), ("重做", true)] {
             let button = gtk::Button::with_label(label);
             let weak = Rc::downgrade(self);
@@ -857,7 +920,7 @@ impl CaptureSession {
                     s.undo(redo);
                 }
             });
-            row.append(&button);
+            row.insert(&button, -1);
         }
         for (label, target) in [
             ("复制", "clipboard"),
@@ -878,7 +941,7 @@ impl CaptureSession {
                     }
                 }
             });
-            row.append(&button);
+            row.insert(&button, -1);
         }
         bar.append(&row);
         bar
@@ -944,8 +1007,9 @@ impl CaptureSession {
             button.set_active(annotation.fill);
         }
         *self.edit_start.borrow_mut() = Some(annotation.clone());
-        let bounds = annotation_bounds(&annotation);
-        let (h, v) = selection_edges(bounds, pixel, tolerance);
+        let bounds = annotation_local_bounds(&annotation);
+        let local = rotate_point(pixel, annotation_pivot(&annotation), -annotation.rotation);
+        let (h, v) = selection_edges(bounds, local, tolerance);
         self.drag.set(Some(if h != 0 || v != 0 {
             Drag::EditResize(bounds, h, v)
         } else {
@@ -969,12 +1033,11 @@ impl CaptureSession {
                     return;
                 }
                 s.pointer.set(p);
-                if s.polyline.get() {
-                    if let Some(a) = s.pending.borrow_mut().as_mut() {
-                        if let Some(last) = a.points.last_mut() {
-                            *last = s.pixel_point(p);
-                        }
-                    }
+                if s.polyline.get()
+                    && let Some(a) = s.pending.borrow_mut().as_mut()
+                    && let Some(last) = a.points.last_mut()
+                {
+                    *last = s.pixel_point(p);
                 }
                 s.update_hover();
                 s.redraw();
@@ -1096,18 +1159,17 @@ impl CaptureSession {
                 } else if s.editing.get().is_none()
                     && s.tool.get() == Tool::Select
                     && x.abs() + y.abs() < 2.0
+                    && let Some(r) = s.hover.get()
                 {
-                    if let Some(r) = s.hover.get() {
-                        s.selection.set(Some(r));
-                    }
+                    s.selection.set(Some(r));
                 }
                 s.drag.set(None);
                 s.magnifier.set(false);
                 s.redraw();
-                if s.tool.get() == Tool::Select {
-                    if let Some(out) = s.options.output.clone() {
-                        s.complete(&out);
-                    }
+                if s.tool.get() == Tool::Select
+                    && let Some(out) = s.options.output.clone()
+                {
+                    s.complete(&out);
                 }
             }
         });
@@ -1145,19 +1207,19 @@ impl CaptureSession {
         double.set_button(1);
         let weak = Rc::downgrade(self);
         double.connect_pressed(move |_, n, _, _| {
-            if n == 2 {
-                if let Some(s) = weak.upgrade() {
-                    if s.editing.get().is_some() {
-                        if s.pending
-                            .borrow()
-                            .as_ref()
-                            .is_some_and(|a| a.tool == Tool::Text)
-                        {
-                            s.text_dialog(s.pointer.get());
-                        }
-                    } else if s.tool.get() == Tool::Select {
-                        s.complete("clipboard");
+            if n == 2
+                && let Some(s) = weak.upgrade()
+            {
+                if s.editing.get().is_some() {
+                    if s.pending
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|a| a.tool == Tool::Text)
+                    {
+                        s.text_dialog(s.pointer.get());
                     }
+                } else if s.tool.get() == Tool::Select {
+                    s.complete("clipboard");
                 }
             }
         });
@@ -1237,31 +1299,20 @@ impl CaptureSession {
                 }
             }
             Some(Drag::EditResize(original, h, v)) => {
-                let resized = resize_rect(
-                    original,
-                    h,
-                    v,
-                    dx * self.frame_scale.get(),
-                    dy * self.frame_scale.get(),
-                    1.0,
-                );
                 if let (Some(before), Some(pending)) = (
                     self.edit_start.borrow().as_ref(),
                     self.pending.borrow_mut().as_mut(),
                 ) {
-                    let sx = resized.width / original.width;
-                    let sy = resized.height / original.height;
-                    pending.points = before
-                        .points
-                        .iter()
-                        .map(|p| Point {
-                            x: resized.x + (p.x - original.x) * sx,
-                            y: resized.y + (p.y - original.y) * sy,
-                        })
-                        .collect();
-                    if pending.tool == Tool::Text {
-                        pending.font_size = (before.font_size * sx.min(sy)).max(1.0);
-                    }
+                    *pending = resize_annotation(
+                        before,
+                        original,
+                        h,
+                        v,
+                        Point {
+                            x: dx * self.frame_scale.get(),
+                            y: dy * self.frame_scale.get(),
+                        },
+                    );
                 }
             }
             None => {}
@@ -1283,8 +1334,13 @@ impl CaptureSession {
         if let Some(pending) = self.pending.borrow().as_ref() {
             paint_preview(cr, &self.surface.borrow(), pending)?;
             if self.editing.get().is_some() {
-                let bounds = annotation_bounds(pending);
+                let bounds = annotation_local_bounds(pending);
+                let pivot = annotation_pivot(pending);
                 let handle = 4.0 * self.frame_scale.get();
+                cr.save()?;
+                cr.translate(pivot.x, pivot.y);
+                cr.rotate(pending.rotation.to_radians());
+                cr.translate(-pivot.x, -pivot.y);
                 cr.set_source_rgba(0.2, 0.7, 1.0, 1.0);
                 cr.set_line_width(self.frame_scale.get());
                 cr.rectangle(bounds.x, bounds.y, bounds.width, bounds.height);
@@ -1295,6 +1351,7 @@ impl CaptureSession {
                         cr.fill()?;
                     }
                 }
+                cr.restore()?;
             }
         }
         cr.restore()?;
@@ -1451,6 +1508,7 @@ impl CaptureSession {
                             s.pending.borrow().as_ref().filter(|a| a.tool == Tool::Text)
                         {
                             annotation.points = previous.points.clone();
+                            annotation.text_scale = previous.text_scale;
                         }
                         if s.editing.get().is_some() {
                             *s.pending.borrow_mut() = Some(annotation);
@@ -1684,15 +1742,15 @@ impl CaptureSession {
                 self.document.borrow().image.height(),
             )
             .context("截图区域为空")?;
+        let origin = self.edit_position.unwrap_or(self.frame_origin.get());
+        let scale = self.output_scale();
+        let position = Point {
+            x: origin.x + x as f64 / scale,
+            y: origin.y + y as f64 / scale,
+        };
         let original = self.document.borrow();
         if x == 0 && y == 0 && w == original.image.width() && h == original.image.height() {
-            return Ok((
-                original.clone(),
-                self.edit_position.unwrap_or(Point {
-                    x: rect.x,
-                    y: rect.y,
-                }),
-            ));
+            return Ok((original.clone(), position));
         }
         let image = image::imageops::crop_imm(original.image.as_ref(), x, y, w, h).to_image();
         let mut doc = Document::new(image);
@@ -1703,17 +1761,6 @@ impl CaptureSession {
                 p.y -= y as f64;
             }
         }
-        let position = if let Some(origin) = self.edit_position {
-            Point {
-                x: origin.x + rect.x,
-                y: origin.y + rect.y,
-            }
-        } else {
-            Point {
-                x: rect.x,
-                y: rect.y,
-            }
-        };
         Ok((doc, position))
     }
 
@@ -1767,7 +1814,13 @@ impl CaptureSession {
         self.document.borrow().clone()
     }
     pub fn resume(self: &Rc<Self>) {
+        if self.done.get() {
+            return;
+        }
         self.suspended.set(false);
+        if let Some(parent) = self.parent() {
+            parent.present();
+        }
         self.schedule_focus_check();
     }
     pub fn parent(&self) -> Option<gtk::Window> {
@@ -1863,9 +1916,32 @@ fn nudge_rect(
     rect
 }
 
-fn annotation_bounds(annotation: &Annotation) -> Rect {
+fn annotation_pivot(annotation: &Annotation) -> Point {
     let first = annotation.points.first().copied().unwrap_or_default();
-    let mut bounds = if annotation.tool == Tool::Text {
+    if annotation.tool == Tool::Text {
+        first
+    } else {
+        let last = annotation.points.last().copied().unwrap_or(first);
+        Point {
+            x: (first.x + last.x) / 2.0,
+            y: (first.y + last.y) / 2.0,
+        }
+    }
+}
+
+fn rotate_point(point: Point, pivot: Point, degrees: f64) -> Point {
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    let dx = point.x - pivot.x;
+    let dy = point.y - pivot.y;
+    Point {
+        x: pivot.x + dx * cos - dy * sin,
+        y: pivot.y + dx * sin + dy * cos,
+    }
+}
+
+fn annotation_local_bounds(annotation: &Annotation) -> Rect {
+    let first = annotation.points.first().copied().unwrap_or_default();
+    if annotation.tool == Tool::Text {
         let dimensions = (|| {
             let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 1, 1).ok()?;
             let context = cairo::Context::new(&surface).ok()?;
@@ -1880,8 +1956,8 @@ fn annotation_bounds(annotation: &Annotation) -> Rect {
         Rect {
             x: first.x,
             y: first.y,
-            width: dimensions.0.max(1) as f64,
-            height: dimensions.1.max(1) as f64,
+            width: (dimensions.0.max(1) as f64 * annotation.text_scale[0]).max(1.0),
+            height: (dimensions.1.max(1) as f64 * annotation.text_scale[1]).max(1.0),
         }
     } else {
         let mut left = first.x;
@@ -1894,54 +1970,74 @@ fn annotation_bounds(annotation: &Annotation) -> Rect {
             right = right.max(point.x);
             bottom = bottom.max(point.y);
         }
-        let padding = annotation.width / 2.0;
         Rect {
-            x: left - padding,
-            y: top - padding,
-            width: (right - left + padding * 2.0).max(1.0),
-            height: (bottom - top + padding * 2.0).max(1.0),
-        }
-    };
-    if annotation.rotation != 0.0 {
-        let center = if annotation.tool == Tool::Text {
-            first
-        } else {
-            let last = annotation.points.last().copied().unwrap_or(first);
-            Point {
-                x: (first.x + last.x) / 2.0,
-                y: (first.y + last.y) / 2.0,
-            }
-        };
-        let angle = annotation.rotation.to_radians();
-        let mut rotated = Vec::with_capacity(4);
-        for x in [bounds.x, bounds.x + bounds.width] {
-            for y in [bounds.y, bounds.y + bounds.height] {
-                let dx = x - center.x;
-                let dy = y - center.y;
-                rotated.push(Point {
-                    x: center.x + dx * angle.cos() - dy * angle.sin(),
-                    y: center.y + dx * angle.sin() + dy * angle.cos(),
-                });
-            }
-        }
-        let left = rotated.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
-        let top = rotated.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
-        bounds = Rect {
             x: left,
             y: top,
-            width: rotated
-                .iter()
-                .map(|p| p.x)
-                .fold(f64::NEG_INFINITY, f64::max)
-                - left,
-            height: rotated
-                .iter()
-                .map(|p| p.y)
-                .fold(f64::NEG_INFINITY, f64::max)
-                - top,
-        };
+            width: (right - left).max(1.0),
+            height: (bottom - top).max(1.0),
+        }
     }
-    bounds
+}
+
+fn annotation_bounds(annotation: &Annotation) -> Rect {
+    let mut bounds = annotation_local_bounds(annotation);
+    if annotation.tool != Tool::Text {
+        let padding = annotation.width / 2.0;
+        bounds.x -= padding;
+        bounds.y -= padding;
+        bounds.width += padding * 2.0;
+        bounds.height += padding * 2.0;
+    }
+    let pivot = annotation_pivot(annotation);
+    let mut left = f64::INFINITY;
+    let mut top = f64::INFINITY;
+    let mut right = f64::NEG_INFINITY;
+    let mut bottom = f64::NEG_INFINITY;
+    for x in [bounds.x, bounds.x + bounds.width] {
+        for y in [bounds.y, bounds.y + bounds.height] {
+            let point = rotate_point(Point { x, y }, pivot, annotation.rotation);
+            left = left.min(point.x);
+            top = top.min(point.y);
+            right = right.max(point.x);
+            bottom = bottom.max(point.y);
+        }
+    }
+    Rect {
+        x: left,
+        y: top,
+        width: right - left,
+        height: bottom - top,
+    }
+}
+
+fn resize_annotation(
+    before: &Annotation,
+    original: Rect,
+    h: i32,
+    v: i32,
+    delta: Point,
+) -> Annotation {
+    let delta = rotate_point(delta, Point::default(), -before.rotation);
+    let resized = resize_rect(original, h, v, delta.x, delta.y, 1.0);
+    let sx = resized.width / original.width;
+    let sy = resized.height / original.height;
+    let mut pending = before.clone();
+    for point in &mut pending.points {
+        point.x = resized.x + (point.x - original.x) * sx;
+        point.y = resized.y + (point.y - original.y) * sy;
+    }
+    if before.tool == Tool::Text {
+        pending.text_scale = [before.text_scale[0] * sx, before.text_scale[1] * sy];
+    }
+    // Resizing moves the renderer's rotation pivot; compensate so the opposite handle stays fixed.
+    let pivot = annotation_pivot(before);
+    let next_pivot = annotation_pivot(&pending);
+    let world_pivot = rotate_point(next_pivot, pivot, before.rotation);
+    for point in &mut pending.points {
+        point.x += world_pivot.x - next_pivot.x;
+        point.y += world_pivot.y - next_pivot.y;
+    }
+    pending
 }
 
 fn annotation_hit(annotation: &Annotation, point: Point, tolerance: f64) -> bool {
@@ -1958,29 +2054,20 @@ fn annotation_hit(annotation: &Annotation, point: Point, tolerance: f64) -> bool
     if !expanded.contains(point) {
         return false;
     }
+    let point = rotate_point(point, annotation_pivot(annotation), -annotation.rotation);
     if annotation.tool == Tool::Text
         || annotation.fill
         || matches!(annotation.tool, Tool::Mosaic | Tool::Blur) && annotation.points.len() <= 2
     {
-        return true;
+        let local = annotation_local_bounds(annotation);
+        return (Rect {
+            x: local.x - tolerance,
+            y: local.y - tolerance,
+            width: local.width + tolerance * 2.0,
+            height: local.height + tolerance * 2.0,
+        })
+        .contains(point);
     }
-    let point = if annotation.rotation != 0.0 {
-        let first = annotation.points[0];
-        let last = annotation.points.last().copied().unwrap_or(first);
-        let center = Point {
-            x: (first.x + last.x) / 2.0,
-            y: (first.y + last.y) / 2.0,
-        };
-        let angle = -annotation.rotation.to_radians();
-        let dx = point.x - center.x;
-        let dy = point.y - center.y;
-        Point {
-            x: center.x + dx * angle.cos() - dy * angle.sin(),
-            y: center.y + dx * angle.sin() + dy * angle.cos(),
-        }
-    } else {
-        point
-    };
     if matches!(annotation.tool, Tool::Rectangle | Tool::Ellipse) {
         let first = annotation.points[0];
         let last = annotation.points.last().copied().unwrap_or(first);
@@ -2018,6 +2105,140 @@ fn segment_distance(point: Point, a: Point, b: Point) -> f64 {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    fn ink_bounds(image: &image::RgbaImage) -> Rect {
+        let mut left = image.width();
+        let mut top = image.height();
+        let mut right = 0;
+        let mut bottom = 0;
+        for (x, y, _) in image.enumerate_pixels().filter(|(_, _, p)| p[3] > 32) {
+            left = left.min(x);
+            top = top.min(y);
+            right = right.max(x + 1);
+            bottom = bottom.max(y + 1);
+        }
+        assert!(right > left && bottom > top, "annotation did not render");
+        Rect {
+            x: left as f64,
+            y: top as f64,
+            width: (right - left) as f64,
+            height: (bottom - top) as f64,
+        }
+    }
+
+    fn assert_rotated_resize_raster(tool: Tool, rotation: f64) -> Result<()> {
+        let annotation = Annotation {
+            tool,
+            points: if tool == Tool::Text {
+                vec![Point { x: 260.0, y: 220.0 }]
+            } else {
+                vec![Point { x: 220.0, y: 200.0 }, Point { x: 300.0, y: 240.0 }]
+            },
+            text: "Snapwell".into(),
+            font_size: 30.0,
+            color: [1.0, 0.0, 0.0, 1.0],
+            rotation,
+            fill: true,
+            ..Default::default()
+        };
+        let local = annotation_local_bounds(&annotation);
+        let pivot = annotation_pivot(&annotation);
+        let (h, v, local_delta) = if rotation == 90.0 {
+            (0, -1, Point { x: 0.0, y: -24.0 })
+        } else {
+            (1, 0, Point { x: 24.0, y: 0.0 })
+        };
+        let delta = rotate_point(local_delta, Point::default(), rotation);
+        let after = resize_annotation(&annotation, local, h, v, delta);
+        let resized = resize_rect(local, h, v, local_delta.x, local_delta.y, 1.0);
+        let sx = resized.width / local.width;
+        let sy = resized.height / local.height;
+        let mut document = Document::new(image::RgbaImage::new(640, 640));
+        document.push(annotation.clone());
+        let before_image = document.render(None)?;
+        let mut expected = image::RgbaImage::new(640, 640);
+        for (x, y, pixel) in before_image
+            .enumerate_pixels()
+            .filter(|(_, _, p)| p[3] > 32)
+        {
+            let point = rotate_point(
+                Point {
+                    x: x as f64 + 0.5,
+                    y: y as f64 + 0.5,
+                },
+                pivot,
+                -rotation,
+            );
+            let point = Point {
+                x: resized.x + (point.x - local.x) * sx,
+                y: resized.y + (point.y - local.y) * sy,
+            };
+            let world = rotate_point(point, pivot, rotation);
+            expected.put_pixel(world.x.floor() as u32, world.y.floor() as u32, *pixel);
+        }
+        document.replace_annotation(0, after.clone())?;
+        let actual = ink_bounds(&document.render(None)?);
+        let expected = ink_bounds(&expected);
+        for (actual, expected) in [
+            (actual.x, expected.x),
+            (actual.y, expected.y),
+            (actual.width, expected.width),
+            (actual.height, expected.height),
+        ] {
+            assert!(
+                (actual - expected).abs() <= 3.0,
+                "{tool:?} at {rotation} degrees: rendered={actual}, expected={expected}"
+            );
+        }
+        let anchor = Point {
+            x: if h > 0 {
+                local.x
+            } else {
+                local.x + local.width
+            },
+            y: if v < 0 {
+                local.y + local.height
+            } else {
+                local.y
+            },
+        };
+        let after_local = annotation_local_bounds(&after);
+        let after_anchor = Point {
+            x: if h > 0 {
+                after_local.x
+            } else {
+                after_local.x + after_local.width
+            },
+            y: if v < 0 {
+                after_local.y + after_local.height
+            } else {
+                after_local.y
+            },
+        };
+        let anchor = rotate_point(anchor, pivot, rotation);
+        let after_anchor = rotate_point(after_anchor, annotation_pivot(&after), rotation);
+        assert!(
+            (anchor.x - after_anchor.x).hypot(anchor.y - after_anchor.y) < 1e-8,
+            "opposite handle moved: before={anchor:?}, after={after_anchor:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rotated_rectangle_resize_matches_rendered_bounds() -> Result<()> {
+        for rotation in [90.0, 45.0] {
+            assert_rotated_resize_raster(Tool::Rectangle, rotation)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rotated_text_resize_matches_rendered_bounds() -> Result<()> {
+        for rotation in [90.0, 45.0] {
+            assert_rotated_resize_raster(Tool::Text, rotation)?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn arrows_resize_the_requested_edge_by_one_capture_pixel() {
@@ -2199,6 +2420,116 @@ mod tests {
             }
             assert!(session.is_done());
             assert!(session.windows.borrow().is_empty());
+            assert!(app.windows().is_empty());
+            let edit_origin = Point { x: -300.0, y: 80.0 };
+            let editor = CaptureSession::edit(
+                &app,
+                bridge.clone(),
+                &settings,
+                Document::new(image::RgbaImage::new(400, 200)),
+                edit_origin,
+                2.0,
+                Box::new(|_, _, _, _| {}),
+            )
+            .await?;
+            assert_eq!(editor.frame_scale(), 1.0);
+            assert_eq!(editor.output_scale(), 2.0);
+            editor.selection.set(Some(Rect {
+                x: 20.0,
+                y: 10.0,
+                width: 200.0,
+                height: 100.0,
+            }));
+            let (cropped, position) = editor.selected_document()?;
+            assert_eq!(cropped.image.dimensions(), (200, 100));
+            assert_eq!(position, Point { x: -290.0, y: 85.0 });
+            let output = editor.output_frame();
+            assert_eq!(output.origin, edit_origin);
+            assert_eq!(output.scale, 2.0);
+            assert_eq!(output.rect, editor.selection.get());
+            editor.close();
+            assert!(app.windows().is_empty());
+            let small = CaptureSession::edit(
+                &app,
+                bridge,
+                &settings,
+                Document::new(image::RgbaImage::new(64, 40)),
+                Point::default(),
+                1.0,
+                Box::new(|_, _, _, _| {}),
+            )
+            .await?;
+            glib::timeout_future(Duration::from_millis(150)).await;
+            let area = small.areas.borrow()[0].clone();
+            let scroll = area
+                .ancestor(gtk::ScrolledWindow::static_type())
+                .and_then(|widget| widget.downcast::<gtk::ScrolledWindow>().ok())
+                .context("editor canvas must have a scrolled viewport")?;
+            let viewport = scroll.child().context("editor viewport missing")?;
+            let window = small.windows.borrow()[0].clone();
+            eprintln!(
+                "small editor: window={}x{}, scroll={}x{}, viewport={}x{}, canvas={}x{}",
+                window.width(),
+                window.height(),
+                scroll.width(),
+                scroll.height(),
+                viewport.width(),
+                viewport.height(),
+                area.width(),
+                area.height()
+            );
+            assert!(
+                scroll.height() >= 120 && viewport.height() >= 120,
+                "toolbar squeezed the small editor canvas: scroll={}, viewport={}",
+                scroll.height(),
+                viewport.height()
+            );
+            assert!(
+                window.width() <= 700,
+                "toolbar forced an oversized editor: {}",
+                window.width()
+            );
+            let token = window.title().context("editor title missing")?;
+            // GTK refreshes its height-for-width Wayland hints after the taller configure.
+            small
+                .bridge
+                .configure(
+                    &token,
+                    serde_json::json!({
+                        "x":0,"y":0,"width":640,"height":800,"kind":"editor","focus":true
+                    }),
+                )
+                .await?;
+            glib::timeout_future(Duration::from_millis(150)).await;
+            small
+                .bridge
+                .configure(
+                    &token,
+                    serde_json::json!({
+                        "x":0,"y":0,"width":360,"height":800,"kind":"editor","focus":true
+                    }),
+                )
+                .await?;
+            glib::timeout_future(Duration::from_millis(150)).await;
+            eprintln!(
+                "narrow editor: window={}x{}, viewport={}x{}",
+                window.width(),
+                window.height(),
+                viewport.width(),
+                viewport.height()
+            );
+            assert!(
+                window.width() <= 400,
+                "toolbar cannot wrap to a narrow window"
+            );
+            assert!(
+                viewport.height() >= 120,
+                "narrow toolbar squeezed the canvas"
+            );
+            small.suspended.set(true);
+            small.close();
+            small.resume();
+            assert!(small.is_done() && small.suspended.get());
             assert!(app.windows().is_empty());
             Ok(())
         })

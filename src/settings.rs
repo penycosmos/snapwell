@@ -44,10 +44,10 @@ pub fn load(config: Option<&Path>) -> Result<gio::Settings> {
         let desktop = gio::Settings::new_full(&schema, None::<&gio::SettingsBackend>, None);
         copy_hotkeys(&settings, &desktop)?;
         settings.connect_changed(None, move |source, key| {
-            if HOTKEYS.contains(&key) {
-                if let Err(error) = desktop.set_strv(key, source.strv(key)) {
-                    eprintln!("Snapwell: 无法更新桌面快捷键：{error}");
-                }
+            if HOTKEYS.contains(&key)
+                && let Err(error) = desktop.set_strv(key, source.strv(key))
+            {
+                eprintln!("Snapwell: 无法更新桌面快捷键：{error}");
             }
         });
     }

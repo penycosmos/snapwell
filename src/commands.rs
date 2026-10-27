@@ -242,6 +242,7 @@ fn parse_paste(args: &[String]) -> Result<Command> {
 pub const HELP: &str = "Snapwell — GNOME Wayland 原生截图与贴图\n\n用法：snapwell [命令]\n  snip [--full|--last|--active-window|--active-screen|--custom]\n       [--area X Y WIDTH HEIGHT|--size WIDTH HEIGHT] [--delay SECONDS]\n       [-o clipboard|pin|quick-save|file-dialog|printer|success|FILE]\n  paste [--clipboard|--plain TEXT|--html HTML|--files FILE...] [--pos X Y]\n  toggle-images | show-images | hide-images\n  create-group [NAME] | switch-group [NAME] | empty-group | groups\n  no-click-through | toggle-click-through\n  whiteboard | history | preferences | show-tray-menu | quit\n\n默认快捷键：F1 截图，F3 贴图，Shift+F3 显示/隐藏贴图。\n截图中：Enter/Ctrl+C 复制，Ctrl+S 保存，Ctrl+T 贴图，Esc 取消。\n";
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     fn args(s: &[&str]) -> Vec<String> {
